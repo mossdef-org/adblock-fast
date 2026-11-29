@@ -112,6 +112,7 @@ sed -i '/^export default {/,/^};/{
 \t// Test helpers (injected by test runner)\
 \t_test_internals: {\
 \t\tdownload_lists: download_lists,\
+\t\tset_uloop: function(v) { uloop = v; },\
 \t\tdetect_file_type: detect_file_type,\
 \t\tdns_modes: dns_modes,\
 \t\tget_cfg: function() { return cfg; },\
@@ -122,6 +123,7 @@ sed -i '/^export default {/,/^};/{
 \t\tstatus_data: status_data,\
 \t\tlist_formats: list_formats,\
 \t\ttmp: tmp,\
+\t\toutput: output,\
 \t\tappend_urls: append_urls,\
 \t\tcount_lines: count_lines,\
 \t\tcount_blocked_domains: count_blocked_domains,\

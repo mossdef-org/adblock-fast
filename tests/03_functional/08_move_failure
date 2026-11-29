@@ -1,0 +1,56 @@
+If installing the refreshed list fails after the old output was released, the
+refresh must be reported as failed and the resolver reset, never restarted on
+the stale list and reported as successful.
+
+-- Testcase --
+import adb from 'adblock-fast';
+import { readfile, writefile, unlink, stat } from 'fs';
+let ti = adb._test_internals;
+writefile(adb.pkg.config_file, '# test configuration\n');
+writefile(adb.pkg.run_file, '# test configuration\n');
+adb.env.load('quiet');
+adb.env.load_config = function() {};
+ti.set_cfg('blocked_domain', 'local.example.org');
+ti.set_cfg('compressed_cache', false);
+let orig_system = global.system, restarts = 0;
+global.system = function(argv, timeout) {
+	if (match('' + argv, /^\/etc\/init\.d\//)) restarts++;
+	return orig_system(argv, timeout);
+};
+// Make the install step fail: drop the staged file just before it is moved.
+let out = ti.output, orig_dns = out.dns, orig_verbose = out.verbose;
+out.dns = function(msg) {
+	if (index(msg, 'Moving dnsmasq file') == 0) unlink(ti.tmp.b);
+	return orig_dns(msg);
+};
+out.verbose = function(...args) {
+	if (index(join('', args), 'Setting up') >= 0) unlink(ti.tmp.b);
+	return orig_verbose(...args);
+};
+
+for (let scenario in ['dnsmasq-file-url', 'lists']) {
+	let lean = scenario == 'dnsmasq-file-url';
+	ti.set_cfg('dns', lean ? 'dnsmasq.conf' : 'dnsmasq.servers');
+	ti.env.dns_set_output_values(lean ? 'dnsmasq.conf' : 'dnsmasq.servers');
+	ti.set_cfg('dnsmasq_config_file_url', lean ? 'file://' + TESTDIR + '/data/domains.txt' : null);
+	writefile(ti.dns_output.file, 'server=/previous.example.org/\n');
+	let before = restarts;
+	let diagnostics = '', orig_warn = global.warn;
+	global.warn = function(...args) { diagnostics += join('', args); };
+	let result = adb.start(['download']);
+	global.warn = orig_warn;
+	let moved_err = filter(result.errors, (e) => e.code == 'errorMovingDataFile');
+	let ok = result.status == 'statusFail' && length(moved_err) == 1 &&
+		!stat(ti.dns_output.file) && restarts > before;
+	printf('%s: %s\n', scenario, ok ? 'PASS' : 'FAIL');
+}
+-- End --
+
+-- Expect stdout --
+dnsmasq-file-url: PASS
+lists: PASS
+-- End --
+
+-- File ubus/service~list~name-adblock-fast.json --
+{}
+-- End --
