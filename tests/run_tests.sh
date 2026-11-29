@@ -123,6 +123,7 @@ sed -i '/^export default {/,/^};/{
 \t\tstatus_data: status_data,\
 \t\tlist_formats: list_formats,\
 \t\ttmp: tmp,\
+\t\toutput: output,\
 \t\tappend_urls: append_urls,\
 \t\tcount_lines: count_lines,\
 \t\tcount_blocked_domains: count_blocked_domains,\

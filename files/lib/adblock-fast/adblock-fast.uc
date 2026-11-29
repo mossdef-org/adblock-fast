@@ -1945,6 +1945,19 @@ function process_file_url(section, url_override, action_override) {
 	return res.ok;
 }
 
+// ── fail_after_release ──────────────────────────────────────────────
+
+// Called when a refresh fails after resolver('cleanup') has released the
+// installed output. The previous filtering can no longer be preserved, so
+// drop leftovers and reset the resolver rather than leave it serving a list
+// that is no longer configured. Returns false for the caller to propagate.
+function fail_after_release() {
+	for (let f in glob('/tmp/' + pkg.name + '_tmp.*') || []) unlink(f);
+	for (let f in [tmp.allowed, tmp.a, tmp.b, tmp.sed, dns_output.file]) unlink(f);
+	resolver('revert');
+	return false;
+}
+
 // ── download_dnsmasq_file ───────────────────────────────────────────
 
 function download_dnsmasq_file() {
@@ -1963,13 +1976,17 @@ function download_dnsmasq_file() {
 		return false;
 	}
 	resolver('cleanup');
+	// cleanup() intentionally preserves the shared dnsmasq config path.
+	// Release it too, so a failed move cannot leave stale data to restart.
+	unlink(dns_output.file);
 	output.dns('Moving dnsmasq file ');
-	if (move_file(tmp.b, dns_output.file)) {
-		output.ok();
-	} else {
+	if (!move_file(tmp.b, dns_output.file)) {
 		output.fail();
 		push(status_data.errors, { code: 'errorMovingDataFile', info: dns_output.file });
+		output.info('\\n');
+		return fail_after_release();
 	}
+	output.ok();
 	output.info('\\n');
 	return true;
 }
@@ -2317,12 +2334,12 @@ function download_lists() {
 	output.verbose('[PROC] ' + step_title + ' ');
 	status_data.message = get_text('statusProcessing') + ': ' + step_title;
 
-	if (move_file(tmp.b, dns_output.file)) {
-		output.ok();
-	} else {
+	if (!move_file(tmp.b, dns_output.file)) {
 		output.fail();
 		push(status_data.errors, { code: 'errorMovingDataFile', info: dns_output.file });
+		return fail_after_release();
 	}
+	output.ok();
 	// Prepend the resolver's file header, if any.
 	switch (cfg.dns) {
 	case 'unbound.adb_list':
@@ -2803,9 +2820,10 @@ function start(args) {
 			let downloaded = (cfg.dns == 'dnsmasq.conf' && cfg.dnsmasq_config_file_url)
 				? download_dnsmasq_file() : download_lists();
 			if (!downloaded) {
-				// The installed resolver configuration and caches are still intact.
-				// Report the failed refresh without reverting working filtering or
-				// replacing its persistent cache with local/canary domains.
+				// Failures before resolver('cleanup') leave the installed configuration
+				// and caches intact; failures after it have already reset the resolver
+				// (fail_after_release). Either way, report the failed refresh without
+				// replacing the persistent cache with local/canary domains.
 				status_data.status = 'statusFail';
 				status_service('on_start_failure');
 				return _build_procd_data();
