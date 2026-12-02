@@ -76,7 +76,7 @@ config file_url
 	option enabled '0'
 
 config file_url
-	option name 'Cats-Team - AdRules DNS'
+	option name 'Cats-Team - AdRules DNS (CN)'
 	option url 'https://cdn.jsdelivr.net/gh/Cats-Team/AdRules@main/domain.txt'
 	option size '4410170'
 	option action 'block'
