@@ -2817,8 +2817,13 @@ function start(args) {
 		resolver('revert');
 	}
 
-	// Compressed cache: create or remove
-	if (cfg.compressed_cache && !adb_file('test_gzip') && adb_file('test')) {
+	// Compressed cache: create if missing, keep if present, remove if disabled.
+	// A valid existing gzip is left alone: downloads clear it beforehand (via
+	// resolver('cleanup')), so its presence here means the block-list was
+	// restored from it or is unchanged — rewriting it would only wear flash.
+	if (cfg.compressed_cache && adb_file('test_gzip')) {
+		// keep existing compressed cache
+	} else if (cfg.compressed_cache && adb_file('test')) {
 		let start_time = time();
 		let step_title = 'Creating ' + cfg.dns + ' compressed cache';
 		output.info(step_title + ' ');
