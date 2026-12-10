@@ -1,0 +1,60 @@
+Test start() during a WAN outage (issue #32): with no gateway, a start that has
+nothing to download keeps the running state, and a start that needs a download
+re-sends the service data (status, firewall rules) instead of returning nothing.
+
+-- File ubus/network.interface~dump.json --
+{ "interface": [ { "interface": "loopback", "up": true, "route": [] }, { "interface": "wan1", "up": false, "route": [] } ] }
+-- End --
+
+-- File ubus/service~list~name-adblock-fast.json --
+{ "adblock-fast": { "data": { "status": "statusSuccess", "message": "", "stats": "adblock-fast is blocking 3 domains", "errors": [], "warnings": [] } } }
+-- End --
+
+-- Testcase --
+import adb from 'adblock-fast';
+import { readfile, writefile } from 'fs';
+let ti = adb._test_internals;
+
+adb.env.load_config();
+ti.set_cfg('gateway_check', 'netifd');
+ti.set_cfg('force_dns', true);
+ti.set_cfg('force_dns_port', '53');
+ti.set_cfg('force_dns_interface', 'lan');
+adb.env.load_config = function() {};
+global.warn = function() {};
+
+printf('gateway: %s\n', adb.env.check_wan_gateway() ? 'YES' : 'NO');
+
+adb.env.load('on_wan1');
+writefile(ti.dns_output.file, 'server=/ads.example/\nserver=/track.example/\nserver=/spy.example/\n');
+
+let show = function(label, r) {
+	if (!r) { printf('%s: null\n', label); return; }
+	printf('%s: status=%s errors=%s firewall=%s stats=%s\n', label, r.status,
+		join(',', map(r.errors, (e) => e.code)) || '-', length(r.firewall) > 0 ? 'YES' : 'NO', r.stats || '-');
+};
+
+// Running fine, nothing to download: skip, no gateway needed.
+show('skip', adb.start(['on_wan1']));
+
+// A download is needed (the last start left an error) but there is no gateway:
+// the block-list stays, the service data comes back with the previous status
+// and the gateway error, so the WAN coming back starts a download.
+writefile(MOCK_SEARCH_PATH[0] + '/ubus/service~list~name-adblock-fast.json',
+	'{ "adblock-fast": { "data": { "status": "statusSuccess", "stats": "adblock-fast is blocking 3 domains", "errors": [ { "code": "errorDownloadingList", "info": "x" } ], "warnings": [] } } }');
+show('download', adb.start(['on_wan1']));
+printf('block-list kept: %s\n', length(readfile(ti.dns_output.file) || '') > 0 ? 'YES' : 'NO');
+
+// No block-list at all and no gateway: fail, but still return the data.
+writefile(MOCK_SEARCH_PATH[0] + '/ubus/service~list~name-adblock-fast.json', '{}');
+writefile(ti.dns_output.file, '');
+show('empty', adb.start(['on_wan1']));
+-- End --
+
+-- Expect stdout --
+gateway: NO
+skip: status=statusSuccess errors=- firewall=YES stats=adblock-fast dev-test is blocking 3 domains (with dnsmasq.servers)
+download: status=statusSuccess errors=errorDownloadingList,errorNoWanGateway firewall=YES stats=adblock-fast is blocking 3 domains
+block-list kept: YES
+empty: status=statusFail errors=errorNoWanGateway firewall=YES stats=-
+-- End --

@@ -1,4 +1,5 @@
-Test that kernel gateway check uses a single system() invocation.
+Test that the kernel gateway check uses a single system() invocation, and that
+env.load() no longer checks the gateway (start() checks it only before a download).
 
 -- Testcase --
 import adb from 'adblock-fast';
@@ -22,14 +23,20 @@ global.system = function(argv, timeout) {
 global.warn = function() {};
 
 let ok = adb.env.load('restart', '0');
+printf('env_load_ok: %s\n', ok ? 'YES' : 'NO');
+printf('env_load_gateway_system_calls: %d\n', kernel_calls);
+
+let gw = adb.env.check_wan_gateway();
 global.system = orig_system;
 global.warn = orig_warn;
 
-printf('env_load_ok: %s\n', ok ? 'YES' : 'NO');
+printf('check_wan_gateway: %s\n', gw ? 'YES' : 'NO');
 printf('kernel_gateway_system_calls: %d\n', kernel_calls);
 -- End --
 
 -- Expect stdout --
 env_load_ok: YES
+env_load_gateway_system_calls: 0
+check_wan_gateway: YES
 kernel_gateway_system_calls: 1
 -- End --

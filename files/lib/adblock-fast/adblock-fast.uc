@@ -1103,6 +1103,30 @@ function append_urls() { // ucode-lsp disable
 
 // ── env.load ────────────────────────────────────────────────────────
 
+// Is there a WAN gateway to download block-lists through? Only a download needs
+// one: start() checks it right before downloading, so a start during a WAN
+// outage that has nothing to download keeps the service running as it is.
+env.check_wan_gateway = function() {
+	switch (cfg.gateway_check) {
+	case 'none':
+		return true;
+	case 'kernel':
+		return system("(ip -4 route show default 2>/dev/null || ip -6 route show default 2>/dev/null) | grep -q .") == 0;
+	case 'netifd':
+	default: {
+		let ub = connect();
+		if (!ub) return false;
+		let dump = ub.call('network.interface', 'dump');
+		ub.disconnect();
+		for (let iface in (dump?.interface || [])) {
+			for (let r in (iface.route || []))
+				if (r.target == '0.0.0.0' || r.target == '::') return true;
+		}
+		return false;
+	}
+	}
+};
+
 env.load = function(param, validation_result) {
 	if (env._loaded) return true;
 	env.load_config();
@@ -1276,35 +1300,6 @@ env.load = function(param, validation_result) {
 		}
 	};
 
-	let _check_netifd_gateway = function() {
-		let ub = connect();
-		if (!ub) return false;
-		let dump = ub.call('network.interface', 'dump');
-		ub.disconnect();
-		if (!dump?.interface) return false;
-		for (let iface in dump.interface) {
-			for (let r in (iface.route || []))
-				if (r.target == '0.0.0.0' || r.target == '::') return true;
-		}
-		return false;
-	};
-
-	let _check_kernel_gateway = function() {
-		return system("(ip -4 route show default 2>/dev/null || ip -6 route show default 2>/dev/null) | grep -q .") == 0;
-	};
-
-	let _check_wan_gateway = function() {
-		switch (cfg.gateway_check) {
-		case 'none':
-			return true;
-		case 'kernel':
-			return _check_kernel_gateway();
-		case 'netifd':
-		default:
-			return _check_netifd_gateway();
-		}
-	};
-
 	// ── param-driven branches ───────────────────────────────────────
 
 	switch (param) {
@@ -1322,11 +1317,6 @@ env.load = function(param, validation_result) {
 		if (!_check_resolver_environment()) return false;
 		_setup_directories();
 		_check_recommended_packages();
-		if (!_check_wan_gateway()) {
-			push(status_data.errors, { code: 'errorNoWanGateway', info: '' });
-			output.error(get_text('errorNoWanGateway'));
-			return false;
-		}
 		append_urls();
 		if (cfg.led) cfg.led = '/sys/class/leds/' + cfg.led;
 		break;
@@ -2683,6 +2673,10 @@ function start(args) {
 	let param = (args && args[0]) || 'on_start';
 
 	_load_status_from_ubus();
+	let prev = {
+		status: status_data.status, message: status_data.message, stats: status_data.stats,
+		errors: status_data.errors, warnings: status_data.warnings,
+	};
 	let prev_status = status_data.status;
 	let prev_errors = length(status_data.errors) > 0;
 	_status_reset();
@@ -2767,6 +2761,24 @@ function start(args) {
 		if (!cfg.blocked_url && !cfg.blocked_domain && !cfg.dnsmasq_config_file_url) {
 			status_data.status = 'statusFail';
 			push(status_data.errors, { code: 'errorNothingToDo', info: '' });
+		} else if (!env.check_wan_gateway()) {
+			// No way to download now (e.g. a WAN outage): leave the running
+			// block-list alone and re-send the service data, since procd replaces
+			// it with whatever this start returns. The error makes the next start
+			// (on the WAN coming back) download again.
+			output.error(get_text('errorNoWanGateway'));
+			if (adb_file('test')) {
+				status_data.status = prev.status || 'statusFail';
+				status_data.message = prev.message;
+				status_data.stats = prev.stats;
+				status_data.warnings = prev.warnings;
+				for (let e in prev.errors)
+					if (e.code != 'errorNoWanGateway') push(status_data.errors, e);
+			} else {
+				status_data.status = 'statusFail';
+			}
+			push(status_data.errors, { code: 'errorNoWanGateway', info: '' });
+			return _build_procd_data();
 		} else {
 			if (!adb_file('test') || adb_file('test_cache') || adb_file('test_gzip')) {
 				output.info('Force-reloading ' + pkg.service_name + '...\\n');

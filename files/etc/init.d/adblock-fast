@@ -44,28 +44,33 @@ restart_service() { rc_procd start_service 'restart'; }
 status_service() { $_ucode status "$@"; }
 service_stopped() { [ "$_fw4_restart" = 1 ] && procd_set_config_changed firewall; }
 service_started() { [ "$_fw4_restart" = 1 ] && procd_set_config_changed firewall; }
+# Triggers use 'interface.update' (netifd's up/update notification) so that a WAN
+# going down does not run a start. procd matches a type with '.*' by its prefix
+# only, so 'interface.*' (or 'interface.*.up') would match 'interface.down' too.
+# Until the first start has run, or while no WAN can be found (e.g. during an
+# outage), any interface update runs a start instead of a guessed WAN name.
 service_triggers() {
-	local wan wan6 procd_trigger_wan6 i
-	if [ ! -s "/dev/shm/${packageName}" ]; then
-		procd_add_raw_trigger "interface.*.up" 5000 "/etc/init.d/${packageName}" start
-	else		
+	local wan wan6 i
+	if [ -s "/dev/shm/${packageName}" ]; then
 		network_flush_cache
 		network_find_wan wan
-		wan="${wan:-wan}"
-		procd_trigger_wan6="$(uci -q get "${packageName}.config.procd_trigger_wan6")"
-		if [ "$procd_trigger_wan6" = '1' ]; then
+		if [ "$(uci -q get "${packageName}.config.procd_trigger_wan6")" = '1' ]; then
 			network_find_wan6 wan6
-			wan6="${wan6:-wan6}"
 		fi
-		for i in $wan $wan6; do
-			procd_add_interface_trigger "interface.*" "$i" "/etc/init.d/${packageName}" start "on_${i}"
-		done
-		procd_add_config_trigger "config.change" "$packageName" "/etc/init.d/${packageName}" reload
-		procd_open_validate
-			load_validate_config
-			load_validate_file_url_section
-		procd_close_validate
 	fi
+	if [ -n "${wan}${wan6}" ]; then
+		for i in $wan $wan6; do
+			procd_add_interface_trigger 'interface.update' "$i" "/etc/init.d/${packageName}" start "on_${i}"
+		done
+	else
+		procd_add_raw_trigger 'interface.update' 5000 "/etc/init.d/${packageName}" start
+	fi
+	[ -s "/dev/shm/${packageName}" ] || return 0
+	procd_add_config_trigger "config.change" "$packageName" "/etc/init.d/${packageName}" reload
+	procd_open_validate
+		load_validate_config
+		load_validate_file_url_section
+	procd_close_validate
 }
 allow()             { $_ucode allow "$@"; }
 check()             { $_ucode check "$@"; }
