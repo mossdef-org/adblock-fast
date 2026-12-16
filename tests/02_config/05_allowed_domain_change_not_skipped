@@ -1,0 +1,52 @@
+Test that start_action() does not discard a config-change trigger when the
+service is already in statusSuccess. Regression test for the bug where start()
+overwrote the 'download' action from trigger_service with 'skip', leaving the
+block-list stale after a whitelist edit (allowed_domain) via UCI/LuCI.
+
+-- Testcase --
+import adb from 'adblock-fast';
+import { writefile, unlink } from 'fs';
+let ti = adb._test_internals;
+
+adb.env.load_config();
+ti.set_cfg('dns', 'dnsmasq.servers');
+ti.env.dns_set_output_values('dnsmasq.servers');
+
+let results = [];
+
+// Block-list exists (the service has run before), so adb_file('test') is true.
+writefile(ti.dns_output.file, 'server=/example.com/\n');
+
+// A config-change trigger requested a download while the service is healthy:
+// the trigger must win over the "already running, skip" optimization. This is
+// the exact case the bug broke (allowed_domain changed via UCI/LuCI).
+push(results, sprintf('trigger download + healthy: %s',
+	adb.start_action(false, 'statusSuccess', 'download') === 'download' ? 'download' : 'WRONG'));
+
+// A restart trigger must also be preserved.
+push(results, sprintf('trigger restart + healthy: %s',
+	adb.start_action(false, 'statusSuccess', 'restart') === 'restart' ? 'restart' : 'WRONG'));
+
+// No config change and the service is healthy: skip is the correct optimization.
+push(results, sprintf('no trigger + healthy: %s',
+	adb.start_action(false, 'statusSuccess', '') === 'skip' ? 'skip' : 'WRONG'));
+
+// Previous errors always force a download, regardless of trigger.
+push(results, sprintf('prev errors: %s',
+	adb.start_action(true, 'statusSuccess', '') === 'download' ? 'download' : 'WRONG'));
+
+// No block-list present: restore from cache or download.
+unlink(ti.dns_output.file);
+push(results, sprintf('no blocklist: %s',
+	adb.start_action(false, '', '') === 'download' ? 'download' : 'WRONG'));
+
+print(join('\n', results) + '\n');
+-- End --
+
+-- Expect stdout --
+trigger download + healthy: download
+trigger restart + healthy: restart
+no trigger + healthy: skip
+prev errors: download
+no blocklist: download
+-- End --
