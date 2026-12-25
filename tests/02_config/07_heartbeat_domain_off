@@ -1,0 +1,26 @@
+Test that heartbeat_domain '-' disables the heartbeat, and that only a missing
+option takes the default domain.
+
+-- Testcase --
+import adb from 'adblock-fast';
+import { mkdir, writefile } from 'fs';
+let ti = adb._test_internals;
+
+let dir = MOCK_SEARCH_PATH[0];
+mkdir(dir);
+mkdir(dir + '/uci');
+
+for (let v in [ '-', null, 'example.com' ]) {
+	let config = { '.name': 'config', '.type': 'config', enabled: '1', verbosity: '0' };
+	if (v != null) config.heartbeat_domain = v;
+	writefile(dir + '/uci/adblock-fast.json', sprintf('%J', { config: [ config ] }));
+	adb.env.load_config();
+	printf('%s: %s\n', v ?? 'not set', ti.get_cfg().heartbeat_domain ?? 'off');
+}
+-- End --
+
+-- Expect stdout --
+-: off
+not set: heartbeat.mossdef.org
+example.com: example.com
+-- End --
