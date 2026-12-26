@@ -2684,6 +2684,20 @@ function status_service(param) {
 // ── start ───────────────────────────────────────────────────────────
 // Returns JSON object for procd_open_data (status, firewall[], errors[], warnings[])
 
+// Choose the action for start(). A config-change trigger (trigger_action, from
+// adb_config_cache 'trigger_service') must not be discarded by the "already
+// running successfully, nothing to do" optimization: when a reload/restart
+// trigger option changed (e.g. allowed_domain), the block-list has to be
+// rebuilt even though the service is healthy.
+function start_action(prev_errors, prev_status, trigger_action) {
+	if (prev_errors) return 'download';
+	if (!adb_file('test')) {
+		return (adb_file('test_gzip') || adb_file('test_cache')) ? 'restore' : 'download';
+	}
+	if (prev_status == 'statusSuccess' && !trigger_action) return 'skip';
+	return trigger_action;
+}
+
 function start(args) {
 	let param = (args && args[0]) || 'on_start';
 
@@ -2708,16 +2722,7 @@ function start(args) {
 	let action = adb_config_cache('get', 'trigger_service');
 	state.fw4_restart = adb_config_cache('get', 'trigger_fw4');
 
-	if (prev_errors) {
-		action = 'download';
-	} else if (!adb_file('test')) {
-		if (adb_file('test_gzip') || adb_file('test_cache'))
-			action = 'restore';
-		else
-			action = 'download';
-	} else if (prev_status == 'statusSuccess') {
-		action = 'skip';
-	}
+	action = start_action(prev_errors, prev_status, action);
 
 	// Normalize action based on param
 	let combo = (action || '') + ':' + param;
@@ -3345,6 +3350,7 @@ export default {
 	// Core lifecycle
 	env,
 	start,
+	start_action,
 	stop,
 	status_service,
 
