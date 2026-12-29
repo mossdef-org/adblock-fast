@@ -177,6 +177,12 @@ const canary = {
 	icloud: 'mask.icloud.com mask-h2.icloud.com',
 };
 
+// A canary domain only works when its lookup fails. A hosts file can only answer
+// with an address, so the canary options are ignored in dnsmasq.addnhosts mode.
+function canary_supported(dns) {
+	return dns != 'dnsmasq.addnhosts';
+}
+
 // ── Mutable Module State ────────────────────────────────────────────
 
 let state = {
@@ -1077,6 +1083,8 @@ function adb_config_cache(action, variable) {
 					if (!t) continue;
 					// computed from the file_url sections, compared below
 					if (t == 'allowed_url' || t == 'blocked_url') continue;
+					if (index(t, 'canary_domains_') == 0 &&
+						!canary_supported(uci(pkg.name).get(pkg.name, 'config', 'dns'))) continue;
 					let val_current = uci(pkg.name).get(pkg.name, 'config', t);
 					let val_old = cached.get(pkg.name, 'config', t);
 					if ('' + (val_current ?? '') != '' + (val_old ?? '')) return 'download';
@@ -2134,9 +2142,9 @@ function download_lists() {
 
 	// Add canary domains and cfg.blocked_domain
 	let canaryDomains = '';
-	if (cfg.canary_domains_icloud)
+	if (canary_supported(cfg.dns) && cfg.canary_domains_icloud)
 		canaryDomains += (canaryDomains ? ' ' : '') + canary.icloud;
-	if (cfg.canary_domains_mozilla)
+	if (canary_supported(cfg.dns) && cfg.canary_domains_mozilla)
 		canaryDomains += (canaryDomains ? ' ' : '') + canary.mozilla;
 
 	output.info('Processing downloads ');
