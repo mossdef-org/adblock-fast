@@ -1,6 +1,6 @@
 Test which config changes make trigger_service ask for a rebuild: anything that
 alters the block-list does, including the file_url sections; a new list size,
-a renamed list or a change to a disabled list does not.
+a renamed list, a change to a disabled list or a download setting does not.
 
 -- Testcase --
 import adb from 'adblock-fast';
@@ -25,6 +25,9 @@ for (let o in ['allow_non_ascii', 'canary_domains_icloud', 'canary_domains_mozil
 	check(o, (c, u) => { c[o] = '1'; });
 check('compressed_cache', (c, u) => { c.compressed_cache = '1'; });
 check('verbosity', (c, u) => { c.verbosity = '2'; });
+for (let o in ['parallel_downloads', 'download_timeout', 'download_connect_timeout', 'download_max_time', 'download_allow_insecure',
+	'curl_additional_param', 'curl_max_file_size', 'curl_retry', 'config_update_enabled', 'config_update_url'])
+	check(o, (c, u) => { c[o] = '7'; });
 check('list enabled', (c, u) => { u[0].enabled = '0'; });
 check('list added', (c, u) => { pop(u); });
 check('list removed', (c, u) => { push(u, { '.name': 'gone', enabled: '1', url: 'https://gone.example/' }); });
@@ -44,6 +47,16 @@ dnsmasq_validity_check: download
 ipv6_enabled: download
 compressed_cache: restart
 verbosity: -
+parallel_downloads: -
+download_timeout: -
+download_connect_timeout: -
+download_max_time: -
+download_allow_insecure: -
+curl_additional_param: -
+curl_max_file_size: -
+curl_retry: -
+config_update_enabled: -
+config_update_url: -
 list enabled: download
 list added: download
 list removed: download
