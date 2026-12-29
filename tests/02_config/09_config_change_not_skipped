@@ -1,0 +1,30 @@
+A reload with a changed option must rebuild, not skip.
+
+-- File ubus/service~list~name-adblock-fast.json --
+{ "adblock-fast": { "data": { "status": "statusSuccess", "message": "", "stats": "", "errors": [], "warnings": [] } } }
+-- End --
+
+-- File uci/shm/adblock-fast.json --
+{ "config": [ { ".name": "config", "enabled": "1", "dns": "dnsmasq.servers", "allowed_domain": [ "old.example" ] } ] }
+-- End --
+
+-- Testcase --
+import adb from 'adblock-fast';
+import { readfile, writefile } from 'fs';
+let ti = adb._test_internals;
+global.warn = function() {};
+adb.env.load_config();
+ti.env.dns_set_output_values('dnsmasq.servers');
+writefile(ti.dns_output.file, 'server=/stale.example/\n');
+writefile(adb.pkg.run_file, 'old config\n');
+print('trigger: ', adb.adb_config_cache('get', 'trigger_service'), '\n');
+let r = adb.start(['reload']);
+print('status: ', r?.status, '\n');
+print('stale kept: ', index(readfile(ti.dns_output.file) || '', 'stale.example') >= 0, '\n');
+-- End --
+
+-- Expect stdout --
+trigger: download
+status: statusSuccess
+stale kept: false
+-- End --

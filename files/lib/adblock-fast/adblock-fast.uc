@@ -25,7 +25,9 @@ const pkg = {
 	dnsmasq_file: '/var/run/adblock-fast/adblock-fast.dnsmasq',
 	run_file: '/dev/shm/adblock-fast',
 	triggers: {
-		reload: 'parallel_downloads debug download_timeout download_connect_timeout download_max_time download_allow_insecure allowed_domain blocked_domain allowed_url blocked_url dns config_update_enabled config_update_url dnsmasq_config_file_url curl_additional_param curl_max_file_size curl_retry',
+		// Only what alters the block-list: options for how the lists are downloaded
+		// apply to the next download, a failed one is retried by the next start.
+		reload: 'allowed_domain blocked_domain allowed_url blocked_url dns dnsmasq_config_file_url allow_non_ascii canary_domains_icloud canary_domains_mozilla dnsmasq_validity_check ipv6_enabled',
 		restart: 'compressed_cache compressed_cache_dir dnsmasq_instance force_dns led force_dns_port smartdns_instance',
 	},
 };
@@ -1039,6 +1041,17 @@ function detect_file_type(file) {
 
 // ── adb_config_cache ────────────────────────────────────────────────
 
+// The enabled file_url sections as one comparable string. Only what affects the
+// block-list counts: 'size' is rewritten by the service itself, 'name' is a label.
+function _file_url_signature(cur) {
+	let urls = [];
+	cur.foreach(pkg.name, 'file_url', (s) => {
+		if (s.enabled == '0' || !s.url) return;
+		push(urls, (s.action || 'block') + ' ' + s.url);
+	});
+	return join('\n', sort(urls));
+}
+
 function adb_config_cache(action, variable) {
 	switch (action) {
 	case 'create':
@@ -1062,11 +1075,13 @@ function adb_config_cache(action, variable) {
 				let reload_triggers = split(pkg.triggers.reload, ' ');
 				for (let t in reload_triggers) {
 					if (!t) continue;
+					// computed from the file_url sections, compared below
 					if (t == 'allowed_url' || t == 'blocked_url') continue;
 					let val_current = uci(pkg.name).get(pkg.name, 'config', t);
 					let val_old = cached.get(pkg.name, 'config', t);
 					if ('' + (val_current ?? '') != '' + (val_old ?? '')) return 'download';
 				}
+				if (_file_url_signature(uci(pkg.name)) != _file_url_signature(cached)) return 'download';
 				let restart_triggers = split(pkg.triggers.restart, ' ');
 				for (let t in restart_triggers) {
 					if (!t) continue;
@@ -2715,7 +2730,7 @@ function start(args) {
 			action = 'restore';
 		else
 			action = 'download';
-	} else if (prev_status == 'statusSuccess') {
+	} else if (prev_status == 'statusSuccess' && action != 'download' && action != 'restart') {
 		action = 'skip';
 	}
 
