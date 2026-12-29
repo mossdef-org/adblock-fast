@@ -1,0 +1,62 @@
+Test that switching dns to another resolver restarts the previous one after the
+new one, except BIND, which is only warned about, and leaves it alone if the
+switch has to wait for the WAN.
+
+-- Testcase --
+import adb from 'adblock-fast';
+import { readfile, writefile, mkdir, stat, unlink } from 'fs';
+let ti = adb._test_internals;
+global.warn = function() {};
+let log = [];
+let orig_system = global.system;
+global.system = function(cmd) {
+	let m = match(cmd, /^\/etc\/init\.d\/([a-z]+) restart/);
+	if (m) push(log, m[1]);
+	return orig_system(cmd);
+};
+
+let top = MOCK_SEARCH_PATH[0];
+for (let d in ['', '/uci', '/uci/shm', '/ubus']) mkdir(top + d);
+let base = readfile(TESTDIR + '/mocks_resolved/uci/adblock-fast.json');
+let set = function(path, dns, gateway) {
+	let c = json(base);
+	c.config[0].dns = dns;
+	c.config[0].gateway_check = gateway;
+	writefile(top + path, sprintf('%J', c));
+};
+writefile(top + '/ubus/network.interface~dump.json', '{ "interface": [ { "interface": "wan1", "up": false, "route": [] } ] }');
+let run = function(label, was, now, gateway, data) {
+	let old = ti.dns_modes[was].file;
+	set('/uci/shm/adblock-fast.json', was, 'none');
+	set('/uci/adblock-fast.json', now, gateway ?? 'none');
+	writefile(top + '/ubus/service~list~name-adblock-fast.json',
+		sprintf('%J', { 'adblock-fast': { data: data ?? { status: 'statusSuccess', dns: was } } }));
+	writefile(adb.pkg.run_file, 'old config\n');
+	for (let m in ti.dns_modes) unlink(ti.dns_modes[m].file);
+	writefile(old, 'x\n');
+	adb.env._loaded = false;
+	log = [];
+	let r = adb.start(['reload']);
+	let left = filter(r?.warnings || [], (w) => w.code == 'warningBindLeftover');
+	printf('%s: %s dns=%s restarted=%s warning=%s old list=%s\n', label, r?.status, r?.dns, join(',', log) || '-',
+		length(left) ? replace(left[0].info, /^.*\//, '') : '-', stat(old) ? 'yes' : 'no');
+	return r;
+};
+run('dnsmasq to unbound', 'dnsmasq.servers', 'unbound.adb_list');
+run('unbound to smartdns', 'unbound.adb_list', 'smartdns.domainset');
+run('smartdns to dnsmasq', 'smartdns.domainset', 'dnsmasq.conf');
+run('other dnsmasq mode', 'dnsmasq.addnhosts', 'dnsmasq.servers');
+run('bind to dnsmasq', 'bind.rpz', 'dnsmasq.servers');
+let r = run('no WAN', 'unbound.adb_list', 'dnsmasq.servers', 'netifd');
+run('WAN is back', 'unbound.adb_list', 'dnsmasq.servers', 'none', r);
+-- End --
+
+-- Expect stdout --
+dnsmasq to unbound: statusSuccess dns=unbound.adb_list restarted=unbound,dnsmasq warning=- old list=no
+unbound to smartdns: statusSuccess dns=smartdns.domainset restarted=smartdns,unbound warning=- old list=no
+smartdns to dnsmasq: statusSuccess dns=dnsmasq.conf restarted=dnsmasq,smartdns warning=- old list=no
+other dnsmasq mode: statusSuccess dns=dnsmasq.servers restarted=dnsmasq warning=- old list=no
+bind to dnsmasq: statusSuccess dns=dnsmasq.servers restarted=dnsmasq warning=bind.rpz.conf old list=no
+no WAN: statusSuccess dns=unbound.adb_list restarted=- warning=- old list=yes
+WAN is back: statusSuccess dns=dnsmasq.servers restarted=dnsmasq,unbound warning=- old list=no
+-- End --

@@ -24,12 +24,16 @@ const pkg = {
 	config_file: '/etc/config/adblock-fast',
 	dnsmasq_file: '/var/run/adblock-fast/adblock-fast.dnsmasq',
 	run_file: '/dev/shm/adblock-fast',
+	led_dir: '/sys/class/leds/',
 	triggers: {
 		// Only what alters the block-list: options for how the lists are downloaded
 		// apply to the next download, a failed one is retried by the next start.
 		// The domain options, canaries included, are compared in domain_changes().
 		reload: 'allowed_url blocked_url dns dnsmasq_config_file_url allow_non_ascii dnsmasq_validity_check ipv6_enabled',
-		restart: 'compressed_cache compressed_cache_dir dnsmasq_instance force_dns led force_dns_port smartdns_instance',
+		// Only what the resolver has to be restarted for: every start, even one which
+		// leaves the block-list alone, applies the force_dns*, led and
+		// compressed_cache* options.
+		restart: 'dnsmasq_instance smartdns_instance',
 	},
 };
 pkg.service_name = pkg.name + ' ' + pkg.version;
@@ -191,6 +195,7 @@ let state = {
 	script_name: pkg.name,
 	output_queue: '',
 	fw4_restart: false,
+	used_dns: null,
 };
 
 // ── Environment (platform capabilities, cached detection) ───────────
@@ -552,13 +557,13 @@ function get_mem_total() {
 }
 
 function led_on(l) {
-	if (l && stat(l + '/trigger'))
-		writefile(l + '/trigger', 'default-on\n');
+	if (l && stat(pkg.led_dir + l + '/trigger'))
+		writefile(pkg.led_dir + l + '/trigger', 'default-on\n');
 }
 
 function led_off(l) {
-	if (l && stat(l + '/trigger'))
-		writefile(l + '/trigger', 'none\n');
+	if (l && stat(pkg.led_dir + l + '/trigger'))
+		writefile(pkg.led_dir + l + '/trigger', 'none\n');
 }
 
 function logger(msg) {
@@ -660,16 +665,17 @@ let status_data = {
 
 function _load_status_from_ubus() {
 	let conn = connect();
-	if (!conn) return;
+	if (!conn) return null;
 	let svc = conn.call('service', 'list', { name: pkg.name });
 	conn.disconnect();
 	let data = svc?.[pkg.name]?.data;
-	if (!data) return;
+	if (!data) return null;
 	status_data.status = data.status || '';
 	status_data.message = data.message || '';
 	status_data.stats = data.stats || '';
 	status_data.errors = data.errors || [];
 	status_data.warnings = data.warnings || [];
+	return data;
 }
 
 function _update_ubus_status() {
@@ -758,6 +764,8 @@ function get_text(r, ...args) {
 	case 'warningMissingRecommendedPackages': return sprintf("Recommended packages are missing: %s", a);
 	case 'warningInvalidCompressedCacheDir': return sprintf("Invalid compressed cache directory '%s'", a);
 	case 'warningFreeRamCheckFail': return "Can't detect free RAM";
+	case 'warningBindLeftover': return sprintf("BIND is no longer used, but was not restarted; remove the include of '%s' and the \"rpz.%s\" response-policy zone from named.conf, then restart named: it may fail to start with them", a, pkg.name);
+	case 'warningStoppingDisabled': return sprintf("The %s is disabled in the config, stopping it", pkg.service_name);
 	case 'warningParallelDownloadsThrottled': return sprintf("Parallel downloads reduced to %s due to low free memory", a);
 	case 'warningDownloadTimeout': return sprintf("Download of %s timed out; the server may be too slow — consider increasing download_timeout, download_connect_timeout or download_max_time", a);
 	case 'warningSanityCheckTLD': return sprintf("Sanity check discovered TLDs in %s", a);
@@ -1153,6 +1161,14 @@ function adb_config_cache(action, variable) {
 	}
 }
 
+// The options as of the last start, null if there was none since boot.
+function last_config() {
+	if (!(stat(pkg.run_file)?.size > 0)) return null;
+	let cur = cursor(dirname(pkg.run_file));
+	cur.load(pkg.name);
+	return parse_options(cur.get_all(pkg.name, 'config') || {}, config_schema);
+}
+
 // ── append_url (collect file_url sections) ──────────────────────────
 
 function append_urls() { // ucode-lsp disable
@@ -1320,7 +1336,8 @@ env.load = function(param, validation_result) {
 
 		// Clean up files for non-active cfg.dns modes
 		for (let mode in dns_modes) {
-			if (mode == cfg.dns) continue;
+			// The mode in use is kept until a download replaces it.
+			if (mode == cfg.dns || mode == state.used_dns) continue;
 			let dc = dns_modes[mode];
 			unlink(dc.cache);
 			unlink(cfg.compressed_cache_dir + '/' + dc.gzip);
@@ -1386,7 +1403,6 @@ env.load = function(param, validation_result) {
 		_setup_directories();
 		_check_recommended_packages();
 		append_urls();
-		if (cfg.led) cfg.led = '/sys/class/leds/' + cfg.led;
 		break;
 
 	case 'quiet':
@@ -1507,9 +1523,10 @@ function _smartdns_instance_config(inst, param) {
 	if (!sdns.get('smartdns', inst)) return;
 	switch (param) {
 	case 'cleanup':
-		sdns.list_remove('smartdns', inst, 'conf_files', dns_output.config);
+		for (let mode in dns_modes)
+			if (index(mode, 'smartdns.') == 0)
+				sdns.list_remove('smartdns', inst, 'conf_files', dns_modes[mode].config);
 		sdns.save('smartdns');
-		unlink(dns_output.config);
 		break;
 	case 'smartdns.domainset':
 		writefile(dns_output.config,
@@ -1550,6 +1567,15 @@ function _unbound_instance_append_force_dns_port(inst) {
 	let instance_port = ubnd.get('unbound', inst, 'listen_port') ?? '53';
 	if (!str_contains_word(cfg.force_dns_port, instance_port))
 		cfg.force_dns_port = (cfg.force_dns_port ? cfg.force_dns_port + ' ' : '') + instance_port;
+}
+
+// Every instance in the resolver's config, whether selected or not.
+function _get_all_instances(config, stype) {
+	let result = [];
+	let cur = cursor();
+	cur.load(config);
+	cur.foreach(config, stype, (s) => push(result, s['.name']));
+	return result;
 }
 
 function _get_dnsmasq_instances() {
@@ -1599,11 +1625,26 @@ function is_dnsmasq_mode() {
 	return false;
 }
 
+// Add the ports the used resolver instances listen on to force_dns_port.
+function append_resolver_ports() {
+	if (is_dnsmasq_mode()) {
+		for (let name in _get_dnsmasq_instances())
+			_dnsmasq_instance_append_force_dns_port(name);
+	} else if (index(cfg.dns, 'smartdns.') == 0) {
+		for (let name in _get_smartdns_instances())
+			_smartdns_instance_append_force_dns_port(name);
+	} else if (cfg.dns == 'unbound.adb_list') {
+		for (let name in _get_all_instances('unbound', 'unbound'))
+			_unbound_instance_append_force_dns_port(name);
+	}
+}
+
 // The init-script / daemon name for the configured resolver. Usually the
 // cfg.dns prefix, except BIND whose daemon and OpenWrt init script are both
 // `named` (the `bind` token matches the RPZ terminology users search for).
-function resolver_service_name() {
-	switch (cfg.dns) {
+function resolver_service_name(dns) {
+	dns = dns || cfg.dns;
+	switch (dns) {
 	case 'dnsmasq.addnhosts':
 	case 'dnsmasq.conf':
 	case 'dnsmasq.ipset':
@@ -1619,7 +1660,7 @@ function resolver_service_name() {
 	case 'bind.rpz':
 		return 'named';
 	}
-	return split(cfg.dns, '.')[0];
+	return split(dns, '.')[0];
 }
 
 // True when named.conf already wires up our RPZ zone (so the one-time setup
@@ -1654,12 +1695,12 @@ function resolver(action) {
 			if (dc.config) unlink(dc.config);
 		}
 		if (stat('/etc/config/dhcp')?.size) {
-			for (let name in _get_dnsmasq_instances())
+			for (let name in _get_all_instances('dhcp', 'dnsmasq'))
 				_dnsmasq_instance_config(name, 'cleanup');
 			if (uci_has_changes('dhcp')) uci('dhcp').commit('dhcp');
 		}
 		if (stat('/etc/config/smartdns')?.size) {
-			for (let name in _get_smartdns_instances())
+			for (let name in _get_all_instances('smartdns', 'smartdns'))
 				_smartdns_instance_config(name, 'cleanup');
 			if (uci_has_changes('smartdns')) uci('smartdns').commit('smartdns');
 		}
@@ -1818,11 +1859,13 @@ function resolver(action) {
 		case 'dnsmasq.nftset':
 		case 'dnsmasq.servers':
 			let confdir_fail = [];
-			for (let name in _get_dnsmasq_instances()) {
+			let dnsmasq_used = _get_dnsmasq_instances();
+			// The deselected ones go first: a conf-dir may be shared with a used one.
+			for (let name in _get_all_instances('dhcp', 'dnsmasq'))
+				if (index(dnsmasq_used, name) < 0) _dnsmasq_instance_config(name, 'cleanup');
+			for (let name in dnsmasq_used)
 				if (_dnsmasq_instance_config(name, cfg.dns) === false)
 					push(confdir_fail, name);
-				_dnsmasq_instance_append_force_dns_port(name);
-			}
 			if (uci_has_changes('dhcp')) uci('dhcp').commit('dhcp');
 			if (length(confdir_fail)) {
 				status_data.status = 'statusFail';
@@ -1842,10 +1885,11 @@ function resolver(action) {
 		case 'smartdns.domainset':
 		case 'smartdns.ipset':
 		case 'smartdns.nftset':
-			for (let name in _get_smartdns_instances()) {
+			let smartdns_used = _get_smartdns_instances();
+			for (let name in _get_all_instances('smartdns', 'smartdns'))
+				if (index(smartdns_used, name) < 0) _smartdns_instance_config(name, 'cleanup');
+			for (let name in smartdns_used)
 				_smartdns_instance_config(name, cfg.dns);
-				_smartdns_instance_append_force_dns_port(name);
-			}
 			if (uci_has_changes('smartdns')) uci('smartdns').commit('smartdns');
 			chmod(dns_output.file, 0660);
 			chmod(dns_output.config, 0660);
@@ -1853,9 +1897,6 @@ function resolver(action) {
 			chown(dns_output.config, 'root', 'root');
 			break;
 		case 'unbound.adb_list':
-			let ubnd_cur = cursor();
-			ubnd_cur.load('unbound');
-			ubnd_cur.foreach('unbound', 'unbound', (s) => _unbound_instance_append_force_dns_port(s['.name']));
 			chmod(dns_output.file, 0660);
 			chown(dns_output.file, 'root', 'unbound');
 			break;
@@ -2660,9 +2701,10 @@ function _build_procd_data() {
 	result.outputGzip = gzip_path;
 
 	// Force DNS
+	append_resolver_ports();
 	let force_dns_ports = [];
 	if (cfg.force_dns && cfg.force_dns_port) {
-		force_dns_ports = split('' + cfg.force_dns_port, /[\s,]+/);
+		force_dns_ports = split('' + cfg.force_dns_port, /[ ,]+/);
 	}
 	result.force_dns_active = length(force_dns_ports) > 0;
 	result.force_dns_ports = force_dns_ports;
@@ -2891,13 +2933,52 @@ function status_service(param) {
 		output.warning(get_text(e.code, e.info));
 }
 
+// Keep the block-list as the cache and restart the resolver without it.
+function stop_blocking() {
+	output.info('Stopping ' + pkg.service_name + '... ');
+	output.verbose('[STOP] Stopping ' + pkg.service_name + '... ');
+	adb_file('create');
+	if (resolver('on_stop')) {
+		system('ipset -q -! flush adb 2>/dev/null; ipset -q -! destroy adb 2>/dev/null');
+		system('nft delete set inet fw4 adb4 2>/dev/null; nft delete set inet fw4 adb6 2>/dev/null');
+		led_off(last_config()?.led);
+		led_off(cfg.led);
+		output.okn();
+		status_data.status = 'statusStopped';
+		status_data.message = '';
+	} else {
+		output.failn();
+		status_data.status = 'statusFail';
+		push(status_data.errors, { code: 'errorStopping', info: '' });
+		output.error(get_text('errorStopping'));
+	}
+}
+
+// After a switch to another resolver, restart the previous one: it still has the
+// block-list in memory, its settings and files are already removed.
+function release_resolver(dns) {
+	let name = resolver_service_name(dns);
+	if (name == resolver_service_name()) return;
+	if (dns == 'bind.rpz') {
+		// named.conf is edited by hand and may include the removed zone snippet,
+		// named would not start then and take the DNS down.
+		push(status_data.warnings, { code: 'warningBindLeftover', info: dns_modes[dns].config });
+		return;
+	}
+	output.info('Restarting ' + name + ', no longer used ');
+	output.verbose('[INIT] Restarting ' + name + ', no longer used ');
+	if (service_restart(name)) output.okn(); else output.failn();
+}
+
 // ── start ───────────────────────────────────────────────────────────
 // Returns JSON object for procd_open_data (status, firewall[], errors[], warnings[])
 
 function start(args) {
 	let param = (args && args[0]) || 'on_start';
 
-	_load_status_from_ubus();
+	// The mode in use may differ from the dns option, if that was changed.
+	let used_dns = _load_status_from_ubus()?.dns || last_config()?.dns;
+	state.used_dns = used_dns;
 	let prev = {
 		status: status_data.status, message: status_data.message, stats: status_data.stats,
 		errors: status_data.errors, warnings: status_data.warnings,
@@ -2905,6 +2986,23 @@ function start(args) {
 	let prev_status = status_data.status;
 	let prev_errors = length(status_data.errors) > 0;
 	_status_reset();
+
+	env.load_config();
+	if (!cfg.enabled) {
+		if (dns_modes[used_dns]) {
+			cfg.dns = used_dns;
+			env.dns_set_output_values(used_dns);
+		}
+		if (adb_file('test')) {
+			output.warning(get_text('warningStoppingDisabled'));
+			stop_blocking();
+		} else {
+			env.load(param);  // only reports that the service is disabled
+		}
+		// No service data: this removes the firewall rules. The run_file is kept, it
+		// has the config the cached block-list was made with.
+		return null;
+	}
 
 	if (param == 'on_boot') {
 		env.load(param);  // on_boot: just loads config + dns_output
@@ -3005,6 +3103,11 @@ function start(args) {
 			// it with whatever this start returns. The error makes the next start
 			// (on the WAN coming back) download again.
 			output.error(get_text('errorNoWanGateway'));
+			// A switch to another dns mode has to wait too.
+			if (dns_modes[used_dns] && stat(dns_modes[used_dns].file)?.size > 0) {
+				cfg.dns = used_dns;
+				env.dns_set_output_values(used_dns);
+			}
 			if (adb_file('test')) {
 				status_data.status = prev.status || 'statusFail';
 				status_data.message = prev.message;
@@ -3033,6 +3136,7 @@ function start(args) {
 			else
 				download_lists();
 			resolver('on_start');
+			if (dns_modes[used_dns]) release_resolver(used_dns);
 		}
 	}
 
@@ -3065,6 +3169,17 @@ function start(args) {
 		push(status_data.errors, { code: 'errorOhSnap', info: '' });
 		status_service('on_start_failure');
 		resolver('revert');
+	}
+
+	// Settings which need neither a new block-list nor a resolver restart.
+	let last = last_config();
+	if (last && last.led != cfg.led) {
+		led_off(last.led);
+		if (status_data.status == 'statusSuccess') led_on(cfg.led);
+	}
+	if (last && last.compressed_cache_dir != cfg.compressed_cache_dir) {
+		for (let mode in dns_modes)
+			unlink(last.compressed_cache_dir + '/' + dns_modes[mode].gzip);
 	}
 
 	// Compressed cache: create if missing, keep if present, remove if disabled.
@@ -3107,24 +3222,7 @@ function dl() {
 
 function stop() {
 	env.load_config();
-	if (adb_file('test')) {
-		output.info('Stopping ' + pkg.service_name + '... ');
-		output.verbose('[STOP] Stopping ' + pkg.service_name + '... ');
-		adb_file('create');
-		if (resolver('on_stop')) {
-			system('ipset -q -! flush adb 2>/dev/null; ipset -q -! destroy adb 2>/dev/null');
-			system('nft delete set inet fw4 adb4 2>/dev/null; nft delete set inet fw4 adb6 2>/dev/null');
-			led_off(cfg.led);
-			output.okn();
-			status_data.status = 'statusStopped';
-			status_data.message = '';
-		} else {
-			output.failn();
-			status_data.status = 'statusFail';
-			push(status_data.errors, { code: 'errorStopping', info: '' });
-			output.error(get_text('errorStopping'));
-		}
-	}
+	if (adb_file('test')) stop_blocking();
 	return { fw4_restart_needed: is_fw4_restart_needed() };
 }
 

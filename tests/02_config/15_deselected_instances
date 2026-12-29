@@ -1,0 +1,82 @@
+Test that resolver instances which are no longer selected lose the block-list
+settings, and that a user's own settings in them are kept.
+
+-- File uci/dhcp.json --
+{ "dnsmasq": [ { ".name": "main", "addnhosts": [ "/etc/own.hosts" ] }, { ".name": "guest", "port": "5353", "serversfile": "/etc/own.servers" }, { ".name": "iot" } ] }
+-- End --
+
+-- File uci/smartdns.json --
+{ "smartdns": [ { ".name": "one", "conf_files": [ "/etc/own.conf" ] }, { ".name": "two" } ] }
+-- End --
+
+-- Testcase --
+import adb from 'adblock-fast';
+import { readfile, writefile, mkdir, unlink } from 'fs';
+let ti = adb._test_internals;
+writefile(TESTDIR + '/etc/dhcp', 'present\n');
+writefile(TESTDIR + '/etc/smartdns', 'present\n');
+global.warn = function() {};
+
+for (let d in ['', '/uci', '/conf']) mkdir(MOCK_SEARCH_PATH[0] + d);
+let base = readfile(TESTDIR + '/mocks_resolved/uci/adblock-fast.json');
+let run = function(label, dns, opt, value, pkg, names) {
+	let c = json(base);
+	c.config[0].dns = dns;
+	c.config[0][opt] = value;
+	writefile(MOCK_SEARCH_PATH[0] + '/uci/adblock-fast.json', sprintf('%J', c));
+	adb.env._loaded = false;
+	adb.env.load('on_start');
+	writefile(ti.dns_output.file, 'x\n');
+	ti.resolver('update_config');
+	printf('%s:\n', label);
+	for (let n in names) {
+		let s = ti.uci(pkg).get_all(pkg, n), used = [];
+		for (let o in ['addnhosts', 'addnmount', 'serversfile', 'conf_files'])
+			if (length(s[o])) push(used, o + '=' + (type(s[o]) == 'array' ? join(',', s[o]) : s[o]));
+		printf('  %s: %s\n', n, replace(join(' ', used), /\/[^ ,]*\/adblock-fast\//g, '~/') || '-');
+	}
+};
+let d = ['main', 'guest', 'iot'];
+run('hosts, all', 'dnsmasq.addnhosts', 'dnsmasq_instance', '*', 'dhcp', d);
+run('hosts, by index', 'dnsmasq.addnhosts', 'dnsmasq_instance', ['0'], 'dhcp', d);
+run('hosts, by name', 'dnsmasq.addnhosts', 'dnsmasq_instance', ['guest', 'iot'], 'dhcp', d);
+run('servers, iot', 'dnsmasq.servers', 'dnsmasq_instance', ['iot'], 'dhcp', d);
+run('servers, none', 'dnsmasq.servers', 'dnsmasq_instance', '-', 'dhcp', d);
+run('smartdns, all', 'smartdns.domainset', 'smartdns_instance', '*', 'smartdns', ['one', 'two']);
+run('smartdns, two', 'smartdns.domainset', 'smartdns_instance', ['two'], 'smartdns', ['one', 'two']);
+run('smartdns, other mode', 'smartdns.nftset', 'smartdns_instance', ['one'], 'smartdns', ['one', 'two']);
+unlink(TESTDIR + '/etc/dhcp');
+unlink(TESTDIR + '/etc/smartdns');
+-- End --
+
+-- Expect stdout --
+hosts, all:
+  main: addnhosts=/etc/own.hosts,~/dnsmasq.addnhosts
+  guest: addnhosts=~/dnsmasq.addnhosts serversfile=/etc/own.servers
+  iot: addnhosts=~/dnsmasq.addnhosts
+hosts, by index:
+  main: addnhosts=/etc/own.hosts,~/dnsmasq.addnhosts
+  guest: serversfile=/etc/own.servers
+  iot: -
+hosts, by name:
+  main: addnhosts=/etc/own.hosts
+  guest: addnhosts=~/dnsmasq.addnhosts serversfile=/etc/own.servers
+  iot: addnhosts=~/dnsmasq.addnhosts
+servers, iot:
+  main: addnhosts=/etc/own.hosts
+  guest: serversfile=/etc/own.servers
+  iot: serversfile=~/dnsmasq.servers
+servers, none:
+  main: addnhosts=/etc/own.hosts
+  guest: serversfile=/etc/own.servers
+  iot: -
+smartdns, all:
+  one: conf_files=/etc/own.conf,~/smartdns.domainset.conf
+  two: conf_files=~/smartdns.domainset.conf
+smartdns, two:
+  one: conf_files=/etc/own.conf
+  two: conf_files=~/smartdns.domainset.conf
+smartdns, other mode:
+  one: conf_files=/etc/own.conf,~/smartdns.nftset.conf
+  two: -
+-- End --
