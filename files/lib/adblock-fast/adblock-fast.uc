@@ -195,6 +195,7 @@ let state = {
 	script_name: pkg.name,
 	output_queue: '',
 	fw4_restart: false,
+	used_dns: null,
 };
 
 // ── Environment (platform capabilities, cached detection) ───────────
@@ -763,6 +764,7 @@ function get_text(r, ...args) {
 	case 'warningMissingRecommendedPackages': return sprintf("Recommended packages are missing: %s", a);
 	case 'warningInvalidCompressedCacheDir': return sprintf("Invalid compressed cache directory '%s'", a);
 	case 'warningFreeRamCheckFail': return "Can't detect free RAM";
+	case 'warningBindLeftover': return sprintf("BIND is no longer used, but was not restarted; remove the include of '%s' and the \"rpz.%s\" response-policy zone from named.conf, then restart named: it may fail to start with them", a, pkg.name);
 	case 'warningStoppingDisabled': return sprintf("The %s is disabled in the config, stopping it", pkg.service_name);
 	case 'warningParallelDownloadsThrottled': return sprintf("Parallel downloads reduced to %s due to low free memory", a);
 	case 'warningDownloadTimeout': return sprintf("Download of %s timed out; the server may be too slow — consider increasing download_timeout, download_connect_timeout or download_max_time", a);
@@ -1334,7 +1336,8 @@ env.load = function(param, validation_result) {
 
 		// Clean up files for non-active cfg.dns modes
 		for (let mode in dns_modes) {
-			if (mode == cfg.dns) continue;
+			// The mode in use is kept until a download replaces it.
+			if (mode == cfg.dns || mode == state.used_dns) continue;
 			let dc = dns_modes[mode];
 			unlink(dc.cache);
 			unlink(cfg.compressed_cache_dir + '/' + dc.gzip);
@@ -1639,8 +1642,9 @@ function append_resolver_ports() {
 // The init-script / daemon name for the configured resolver. Usually the
 // cfg.dns prefix, except BIND whose daemon and OpenWrt init script are both
 // `named` (the `bind` token matches the RPZ terminology users search for).
-function resolver_service_name() {
-	switch (cfg.dns) {
+function resolver_service_name(dns) {
+	dns = dns || cfg.dns;
+	switch (dns) {
 	case 'dnsmasq.addnhosts':
 	case 'dnsmasq.conf':
 	case 'dnsmasq.ipset':
@@ -1656,7 +1660,7 @@ function resolver_service_name() {
 	case 'bind.rpz':
 		return 'named';
 	}
-	return split(cfg.dns, '.')[0];
+	return split(dns, '.')[0];
 }
 
 // True when named.conf already wires up our RPZ zone (so the one-time setup
@@ -2950,13 +2954,31 @@ function stop_blocking() {
 	}
 }
 
+// After a switch to another resolver, restart the previous one: it still has the
+// block-list in memory, its settings and files are already removed.
+function release_resolver(dns) {
+	let name = resolver_service_name(dns);
+	if (name == resolver_service_name()) return;
+	if (dns == 'bind.rpz') {
+		// named.conf is edited by hand and may include the removed zone snippet,
+		// named would not start then and take the DNS down.
+		push(status_data.warnings, { code: 'warningBindLeftover', info: dns_modes[dns].config });
+		return;
+	}
+	output.info('Restarting ' + name + ', no longer used ');
+	output.verbose('[INIT] Restarting ' + name + ', no longer used ');
+	if (service_restart(name)) output.okn(); else output.failn();
+}
+
 // ── start ───────────────────────────────────────────────────────────
 // Returns JSON object for procd_open_data (status, firewall[], errors[], warnings[])
 
 function start(args) {
 	let param = (args && args[0]) || 'on_start';
 
-	let running = _load_status_from_ubus();
+	// The mode in use may differ from the dns option, if that was changed.
+	let used_dns = _load_status_from_ubus()?.dns || last_config()?.dns;
+	state.used_dns = used_dns;
 	let prev = {
 		status: status_data.status, message: status_data.message, stats: status_data.stats,
 		errors: status_data.errors, warnings: status_data.warnings,
@@ -2967,11 +2989,9 @@ function start(args) {
 
 	env.load_config();
 	if (!cfg.enabled) {
-		// The dns option may have been changed too: stop the mode which is in use.
-		let dns = running?.dns || last_config()?.dns;
-		if (dns_modes[dns]) {
-			cfg.dns = dns;
-			env.dns_set_output_values(dns);
+		if (dns_modes[used_dns]) {
+			cfg.dns = used_dns;
+			env.dns_set_output_values(used_dns);
 		}
 		if (adb_file('test')) {
 			output.warning(get_text('warningStoppingDisabled'));
@@ -3083,6 +3103,11 @@ function start(args) {
 			// it with whatever this start returns. The error makes the next start
 			// (on the WAN coming back) download again.
 			output.error(get_text('errorNoWanGateway'));
+			// A switch to another dns mode has to wait too.
+			if (dns_modes[used_dns] && stat(dns_modes[used_dns].file)?.size > 0) {
+				cfg.dns = used_dns;
+				env.dns_set_output_values(used_dns);
+			}
 			if (adb_file('test')) {
 				status_data.status = prev.status || 'statusFail';
 				status_data.message = prev.message;
@@ -3111,6 +3136,7 @@ function start(args) {
 			else
 				download_lists();
 			resolver('on_start');
+			if (dns_modes[used_dns]) release_resolver(used_dns);
 		}
 	}
 
