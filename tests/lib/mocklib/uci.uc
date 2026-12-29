@@ -71,14 +71,22 @@ let fixup_config = (config) => { // ucode-lsp disable
 };
 
 return {
-	cursor: () => ({
+	cursor: (confdir) => ({
 		_configs: {},
 		_dirty: {},
 
 		load: function(file) {
 			let basename = replace(file, /^.+\//, ''),
 			    path = sprintf("uci/%s.json", basename),
-			    mock = mocklib.read_json_file(path);
+			    mock;
+
+			// A cursor on another confdir may have its own fixture, e.g.
+			// uci/shm/<package>.json for the run_file copy of the config.
+			if (confdir)
+				mock = mocklib.read_json_file(sprintf("uci/%s/%s.json",
+					replace(confdir, /^.*\//, ''), basename));
+			if (!mock || mock != mock)
+				mock = mocklib.read_json_file(path);
 
 			if (!mock || mock != mock) {
 				mocklib.I("No configuration fixture defined for uci package %s.", file);
