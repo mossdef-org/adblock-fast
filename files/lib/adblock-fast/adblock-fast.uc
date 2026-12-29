@@ -27,7 +27,8 @@ const pkg = {
 	triggers: {
 		// Only what alters the block-list: options for how the lists are downloaded
 		// apply to the next download, a failed one is retried by the next start.
-		reload: 'allowed_domain blocked_domain allowed_url blocked_url dns dnsmasq_config_file_url allow_non_ascii canary_domains_icloud canary_domains_mozilla dnsmasq_validity_check ipv6_enabled',
+		// The domain options, canaries included, are compared in domain_changes().
+		reload: 'allowed_url blocked_url dns dnsmasq_config_file_url allow_non_ascii dnsmasq_validity_check ipv6_enabled',
 		restart: 'compressed_cache compressed_cache_dir dnsmasq_instance force_dns led force_dns_port smartdns_instance',
 	},
 };
@@ -178,9 +179,10 @@ const canary = {
 };
 
 // A canary domain only works when its lookup fails. A hosts file can only answer
-// with an address, so the canary options are ignored in dnsmasq.addnhosts mode.
+// with an address and the ipset/nftset modes let the lookup through, so the
+// canary options are ignored in those modes.
 function canary_supported(dns) {
-	return dns != 'dnsmasq.addnhosts';
+	return dns != 'dnsmasq.addnhosts' && !match(dns, /\.(ipset|nftset)$/);
 }
 
 // ── Mutable Module State ────────────────────────────────────────────
@@ -1058,6 +1060,44 @@ function _file_url_signature(cur) {
 	return join('\n', sort(urls));
 }
 
+function _has_allow_list() {
+	let found = false;
+	uci(pkg.name).foreach(pkg.name, 'file_url', (s) => {
+		if (s.enabled != '0' && s.url && s.action == 'allow') found = true;
+	});
+	return found;
+}
+
+// The domains allowed and blocked by the options of the main config section.
+function _domain_options(cur) {
+	let get = (o) => {
+		let v = cur.get(pkg.name, 'config', o) ?? '';
+		return filter(split(replace(type(v) == 'array' ? join(' ', v) : '' + v, /,/g, ' '), /\s+/), (d) => length(d) > 0);
+	};
+	let res = { allowed: get('allowed_domain'), blocked: get('blocked_domain') };
+	if (canary_supported(cfg.dns)) {
+		let opts = parse_options(cur.get_all(pkg.name, 'config') || {}, config_schema);
+		if (opts.canary_domains_icloud) push(res.blocked, ...split(canary.icloud, ' '));
+		if (opts.canary_domains_mozilla) push(res.blocked, ...split(canary.mozilla, ' '));
+	}
+	return res;
+}
+
+// What changed in the domain options since the last start. An external dnsmasq
+// config file is used as is, so they do not matter with it.
+function domain_changes() {
+	let res = { allowed: [], blocked: [], removed: false };
+	if (cfg.dns == 'dnsmasq.conf' && cfg.dnsmasq_config_file_url) return res;
+	let cached = cursor(dirname(pkg.run_file));
+	cached.load(pkg.name);
+	let was = _domain_options(cached), now = _domain_options(uci(pkg.name));
+	for (let k in ['allowed', 'blocked']) {
+		res[k] = filter(now[k], (d) => index(was[k], d) < 0);
+		if (length(filter(was[k], (d) => index(now[k], d) < 0))) res.removed = true;
+	}
+	return res;
+}
+
 function adb_config_cache(action, variable) {
 	switch (action) {
 	case 'create':
@@ -1083,13 +1123,17 @@ function adb_config_cache(action, variable) {
 					if (!t) continue;
 					// computed from the file_url sections, compared below
 					if (t == 'allowed_url' || t == 'blocked_url') continue;
-					if (index(t, 'canary_domains_') == 0 &&
-						!canary_supported(uci(pkg.name).get(pkg.name, 'config', 'dns'))) continue;
 					let val_current = uci(pkg.name).get(pkg.name, 'config', t);
 					let val_old = cached.get(pkg.name, 'config', t);
 					if ('' + (val_current ?? '') != '' + (val_old ?? '')) return 'download';
 				}
 				if (_file_url_signature(uci(pkg.name)) != _file_url_signature(cached)) return 'download';
+				// Added domains can be applied to the existing block-list. A removed one
+				// cannot: the lists may have it too. Nor can a blocked one when there is
+				// an allow-list, which may have it.
+				let changes = domain_changes();
+				if (changes.removed || (length(changes.blocked) && _has_allow_list())) return 'download';
+				if (length(changes.allowed) || length(changes.blocked)) return 'rebuild';
 				let restart_triggers = split(pkg.triggers.restart, ' ');
 				for (let t in restart_triggers) {
 					if (!t) continue;
@@ -2399,6 +2443,149 @@ function download_lists() {
 	return true;
 }
 
+// ── rebuild_blocklist ───────────────────────────────────────────────
+
+// Remove the domains AND every subdomain of them from the block-list (a left
+// boundary of start-of-field or a literal '.'), while leaving unrelated names
+// that merely share the suffix as a substring (myDOMAIN, DOMAIN.evil.com)
+// untouched. Each mode's on-disk format needs its own boundary anchors.
+function _remove_from_blocklist(domains) {
+	let expr;
+	switch (cfg.dns) {
+	case 'dnsmasq.addnhosts':
+	case 'dnsmasq.conf':
+	case 'dnsmasq.ipset':
+	case 'dnsmasq.nftset':
+	case 'dnsmasq.servers':
+		// Domain sits between '/' (or a space, for addnhosts) and '/' (or
+		// end-of-line): server=/d/, local=/d/, ipset=/d/adb, '127.0.0.1 d'.
+		expr = '\\:[/. ]%s\\(/\\|$\\):d';
+		break;
+	case 'smartdns.domainset':
+	case 'smartdns.ipset':
+	case 'smartdns.nftset':
+		// Bare domain, one per line.
+		expr = '/\\(^\\|\\.\\)%s$/d';
+		break;
+	case 'unbound.adb_list':
+		// local-zone: "d." always_nxdomain — domain between '"' and the
+		// trailing '."'.
+		expr = '\\:[."]%s\\.":d';
+		break;
+	case 'bind.rpz':
+		// The apex/wildcard RPZ records for the domain and any subdomain
+		// of it: '[*.]d CNAME .', '[*.]sub.d CNAME .'.
+		expr = '/^\\(.*\\.\\)\\{0,1\\}%s CNAME \\.$/d';
+		break;
+	}
+	if (!expr || !length(domains)) return true;
+	return sed_inplace(join('\n', map(domains, (d) => sprintf(expr, replace(d, /\./g, '\\.')))), dns_output.file);
+}
+
+// Drop the addresses collected for domains that may no longer be blocked.
+function _flush_sets() {
+	switch (cfg.dns) {
+	case 'dnsmasq.ipset':
+		output.verbose('[PROC] Flushing adb ipset ');
+		if (system('ipset -q -! flush adb 2>/dev/null') == 0) output.ok(); else output.fail();
+		break;
+	case 'dnsmasq.nftset':
+		output.verbose('[PROC] Flushing adb nft sets ');
+		system('nft flush set inet fw4 adb6 2>/dev/null');
+		if (system('nft flush set inet fw4 adb4 2>/dev/null') == 0) output.ok(); else output.fail();
+		break;
+	}
+}
+
+// The domain itself and its parents: a.b.c -> a.b.c, b.c, c. A hosts file does
+// not cover subdomains, so there only the domain itself counts.
+function _covering_domains(domain) {
+	if (cfg.dns == 'dnsmasq.addnhosts') return [domain];
+	let labels = split(domain, '.');
+	return map(labels, (l, i) => join('.', slice(labels, i)));
+}
+
+// Add domains to the block-list the way download_lists() would: cleaned up,
+// without the ones already covered and replacing their own subdomains.
+function _add_to_blocklist(domains) {
+	let to_lines = (cmd) => filter(split(cmd_output(cmd) || '', '\n'), (l) => length(l) > 0);
+	let format = (list, filter_expr, out) => {
+		writefile(tmp.a, join('\n', list) + '\n');
+		return system(sprintf('sed %s %s >> %s', shell_quote(filter_expr || ''), shell_quote(tmp.a), shell_quote(out))) == 0;
+	};
+
+	writefile(tmp.a, join('\n', domains) + '\n');
+	domains = uniq(to_lines(sprintf('sed %s %s', shell_quote(list_formats.domains.filter), shell_quote(tmp.a))));
+	if (!cfg.allow_non_ascii)
+		domains = filter(domains, (d) => !match(d, /[^a-zA-Z0-9=\/.-]/));
+	if (!length(domains)) return true;
+
+	// Look all the covering domains up in one pass over the block-list.
+	let names = [];
+	for (let d in domains) push(names, ..._covering_domains(d));
+	writefile(tmp.b, '');
+	if (!format(uniq(names), dns_output.filter, tmp.b)) return false;
+	let present = to_lines(sprintf('grep -Fx -f %s %s | sed %s', shell_quote(tmp.b),
+		shell_quote(dns_output.file), shell_quote(dns_output.parse_filter || '')));
+	let add = filter(domains, (d) => !length(filter(_covering_domains(d),
+		(c) => index(present, c) >= 0 || (c != d && index(domains, c) >= 0))));
+	if (!length(add)) return true;
+
+	if (cfg.dns != 'dnsmasq.addnhosts' && !_remove_from_blocklist(add)) return false;
+	ensure_trailing_newline(dns_output.file);
+	if (!format(add, dns_output.filter, dns_output.file)) return false;
+	return !dns_output.filter_ipv6 || format(add, dns_output.filter_ipv6, dns_output.file);
+}
+
+// Apply the domains added to the config to the existing block-list. Returns
+// false when that is not possible and the lists have to be downloaded.
+function rebuild_blocklist() {
+	if (!adb_file('test')) {
+		// Stopped: the block-list is in the cache.
+		for (let f in [dns_output.file, dns_output.cache])
+			if (f) mkdir_p(dirname(f));
+		if (!adb_file('test_cache') && !(adb_file('test_gzip') && adb_file('unpack_gzip'))) return false;
+		if (!adb_file('restore')) return false;
+	}
+
+	let changes = domain_changes();
+	output.info('Updating block-list ');
+	output.verbose('[PROC] Applying added domains to the block-list ');
+	status_data.status = 'statusProcessing';
+	status_data.message = get_text('statusProcessing') + ': Applying added domains to the block-list';
+
+	let ok = true;
+	let allowed = changes.allowed;
+	if (length(changes.blocked)) {
+		ok = _add_to_blocklist(changes.blocked);
+		// Allowed domains win, the old ones over the added blocked ones too.
+		allowed = _domain_options(uci(pkg.name)).allowed;
+	}
+	if (ok && length(allowed)) {
+		ok = _remove_from_blocklist(allowed);
+		if (ok && dns_output.allow_filter) {
+			writefile(tmp.a, join('\n', allowed) + '\n');
+			ok = system(sprintf("sed -E %s %s >> %s", shell_quote(dns_output.allow_filter),
+				shell_quote(tmp.a), shell_quote(dns_output.file))) == 0;
+		}
+		_flush_sets();
+	}
+	// BIND wants a new serial with every change of the zone.
+	if (ok && cfg.dns == 'bind.rpz')
+		ok = sed_inplace(sprintf('2s/( [0-9]* /( %d /', time()), dns_output.file);
+	for (let f in [tmp.a, tmp.b]) unlink(f);
+
+	ok = ok && adb_file('test');
+	if (ok) {
+		// Made from the old block-list, start() creates a new one.
+		adb_file('remove_gzip');
+		output.okn();
+	} else {
+		output.failn();
+	}
+	return ok;
+}
+
 // ── adb_config_update ───────────────────────────────────────────────
 
 function adb_config_update(param) {
@@ -2734,11 +2921,12 @@ function start(args) {
 	if (prev_errors) {
 		action = 'download';
 	} else if (!adb_file('test')) {
-		if (adb_file('test_gzip') || adb_file('test_cache'))
-			action = 'restore';
-		else
+		// The cached block-list is outdated if the config was changed since.
+		if (!adb_file('test_gzip') && !adb_file('test_cache'))
 			action = 'download';
-	} else if (prev_status == 'statusSuccess' && action != 'download' && action != 'restart') {
+		else if (action != 'download' && action != 'rebuild')
+			action = 'restore';
+	} else if (prev_status == 'statusSuccess' && index(['download', 'rebuild', 'restart'], action) < 0) {
 		action = 'skip';
 	}
 
@@ -2748,6 +2936,8 @@ function start(args) {
 		action = (adb_file('test_gzip') || adb_file('test_cache')) ? 'restore' : 'download';
 	} else if (param == 'download' || action == 'download') {
 		action = 'download';
+	} else if (action == 'rebuild') {
+		action = 'rebuild';
 	} else if (action == 'restart') {
 		action = 'restart';
 	} else if (action == 'restore') {
@@ -2792,6 +2982,16 @@ function start(args) {
 				output.error(get_text('errorRestoreCache'));
 				action = 'download';
 			}
+		}
+	}
+
+	if (action == 'rebuild') {
+		if (rebuild_blocklist()) {
+			cfg.dnsmasq_sanity_check = false;
+			cfg.heartbeat_domain = null;
+			resolver('on_start');
+		} else {
+			action = 'download';
 		}
 	}
 
@@ -2952,39 +3152,7 @@ function allow(string) {
 	for (let c in split('' + string, /\s+/)) {
 		if (!c) continue;
 		output.verbose('  ' + c + ' ');
-		let escaped = replace(c, /\./g, '\\.');
-		// Allowing a domain removes the block for that exact name AND every
-		// subdomain of it (a left boundary of start-of-field or a literal '.'),
-		// while leaving unrelated names that merely share the suffix as a
-		// substring (myDOMAIN, DOMAIN.evil.com) untouched. Each mode's on-disk
-		// format needs its own boundary anchors.
-		switch (cfg.dns) {
-		case 'dnsmasq.addnhosts':
-		case 'dnsmasq.conf':
-		case 'dnsmasq.ipset':
-		case 'dnsmasq.nftset':
-		case 'dnsmasq.servers':
-			// Domain sits between '/' (or a space, for addnhosts) and '/' (or
-			// end-of-line): server=/d/, local=/d/, ipset=/d/adb, '127.0.0.1 d'.
-			sed_inplace(sprintf('\\:[/. ]%s\\(/\\|$\\):d', escaped), dns_output.file);
-			break;
-		case 'smartdns.domainset':
-		case 'smartdns.ipset':
-		case 'smartdns.nftset':
-			// Bare domain, one per line.
-			sed_inplace(sprintf('/\\(^\\|\\.\\)%s$/d', escaped), dns_output.file);
-			break;
-		case 'unbound.adb_list':
-			// local-zone: "d." always_nxdomain — domain between '"' and the
-			// trailing '."'.
-			sed_inplace(sprintf('\\:[."]%s\\.":d', escaped), dns_output.file);
-			break;
-		case 'bind.rpz':
-			// Drop the apex/wildcard RPZ records for the domain and any subdomain
-			// of it: '[*.]d CNAME .', '[*.]sub.d CNAME .'.
-			sed_inplace(sprintf('/^\\(.*\\.\\)\\{0,1\\}%s CNAME \\.$/d', escaped), dns_output.file);
-			break;
-		}
+		_remove_from_blocklist([c]);
 		output.ok();
 		if (dns_output.allow_filter) {
 			system(sprintf("echo %s | sed -E '%s' >> %s", shell_quote(c), dns_output.allow_filter, shell_quote(dns_output.file)));
@@ -3008,17 +3176,7 @@ function allow(string) {
 		adb_config_cache('create');
 		status_data.stats = pkg.service_name + ' is blocking ' + count_blocked_domains() + ' domains (with ' + cfg.dns + ')';
 		output.ok();
-		switch (cfg.dns) {
-		case 'dnsmasq.ipset':
-			output.verbose('[PROC] Flushing adb ipset ');
-			if (system('ipset -q -! flush adb 2>/dev/null') == 0) output.ok(); else output.fail();
-			break;
-		case 'dnsmasq.nftset':
-			output.verbose('[PROC] Flushing adb nft sets ');
-			system('nft flush set inet fw4 adb6 2>/dev/null');
-			if (system('nft flush set inet fw4 adb4 2>/dev/null') == 0) output.ok(); else output.fail();
-			break;
-		}
+		_flush_sets();
 		output.dns('Restarting ' + resolver_name + ' ');
 		if (service_restart(resolver_name)) output.ok(); else output.fail();
 	} else {

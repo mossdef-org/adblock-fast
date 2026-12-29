@@ -1,0 +1,87 @@
+Test that domains added to the config are applied to the existing block-list
+without a download: there is no gateway, and in every mode the result has the same
+entries as a full build with the new config. A compressed cache is made again.
+
+-- File ubus/network.interface~dump.json --
+{ "interface": [ { "interface": "loopback", "up": true, "route": [] }, { "interface": "wan1", "up": false, "route": [] } ] }
+-- End --
+
+-- File ubus/service~list~name-adblock-fast.json --
+{ "adblock-fast": { "data": { "status": "statusSuccess", "message": "", "stats": "", "errors": [], "warnings": [] } } }
+-- End --
+
+-- Testcase --
+import adb from 'adblock-fast';
+import { chmod, readfile, writefile, mkdir, popen, unlink } from 'fs';
+let ti = adb._test_internals;
+global.warn = function() {};
+
+for (let d in ['', '/uci', '/uci/shm']) mkdir(MOCK_SEARCH_PATH[0] + d);
+mkdir(TESTDIR + '/cache');
+let base = readfile(TESTDIR + '/mocks_resolved/uci/adblock-fast.json');
+writefile(TESTDIR + '/list.txt', join('\n', ['ads.example', 'x.ads.example', 'track.example', 'a.b.newblock.example',
+	'cdn.good.example', 'good.example', 'notgood.example', 'keep.parent.example', 'zz.example', 'covered.example']) + '\n');
+for (let cmd in ['named', 'named-checkzone']) {
+	writefile(TESTDIR + '/stubs/' + cmd, '#!/bin/sh\nexit 0\n');
+	chmod(TESTDIR + '/stubs/' + cmd, 0755);
+}
+
+let config = (mode, allowed, blocked, canary) => {
+	let c = json(base);
+	c.file_url = [ { '.name': 'l', enabled: '1', action: 'block', url: 'file://' + TESTDIR + '/list.txt' } ];
+	let o = c.config[0];
+	o.dns = mode; o.gateway_check = 'netifd'; o.compressed_cache = '1';
+	o.ipv6_enabled = '1';
+	o.allowed_domain = allowed; o.blocked_domain = blocked;
+	if (canary) o.canary_domains_mozilla = '1';
+	return sprintf('%J', c);
+};
+let live = (c) => writefile(MOCK_SEARCH_PATH[0] + '/uci/adblock-fast.json', c);
+// Entries without the RPZ serial, sorted.
+let entries = (cmd) => {
+	let p = popen(cmd + " | sed '/IN SOA/d' | sort");
+	let r = p.read('all'); p.close(); return r;
+};
+let build = (c) => {
+	live(c);
+	adb.env.load_config();
+	ti.append_urls();
+	ti.download_lists();
+	return entries('cat ' + ti.dns_output.file);
+};
+
+for (let mode in keys(ti.dns_modes)) {
+	let was = config(mode, ['keep.parent.example'], ['old.example'], false);
+	let now = config(mode, ['keep.parent.example', 'good.example'],
+		['old.example', 'newblock.example', 'sub.covered.example', 'parent.example', 'sub.good.example', 'ADS_bad!'], true);
+	let want = build(now);
+	build(was);
+	unlink(ti.dns_output.gzip);
+	system('gzip -c ' + ti.dns_output.file + ' > ' + ti.dns_output.gzip);
+
+	live(now);
+	writefile(MOCK_SEARCH_PATH[0] + '/uci/shm/adblock-fast.json', was);
+	writefile(adb.pkg.run_file, 'old config\n');
+	adb.env.load_config();
+	let action = adb.adb_config_cache('get', 'trigger_service');
+	let r = adb.start(['reload']);
+	let got = entries('cat ' + ti.dns_output.file);
+	printf('%s: %s status=%s errors=%s same=%s cache=%s\n', mode, action, r?.status,
+		join(',', map(r?.errors || [], (e) => e.code)) || '-', got == want ? 'YES' : 'NO',
+		entries('gzip -dc ' + ti.dns_output.gzip) == want ? 'YES' : 'NO');
+	if (got != want) printf('want:\n%s\ngot:\n%s\n', want, got);
+}
+-- End --
+
+-- Expect stdout --
+dnsmasq.addnhosts: rebuild status=statusSuccess errors=- same=YES cache=YES
+dnsmasq.conf: rebuild status=statusSuccess errors=- same=YES cache=YES
+dnsmasq.ipset: rebuild status=statusSuccess errors=- same=YES cache=YES
+dnsmasq.nftset: rebuild status=statusSuccess errors=- same=YES cache=YES
+dnsmasq.servers: rebuild status=statusSuccess errors=- same=YES cache=YES
+smartdns.domainset: rebuild status=statusSuccess errors=- same=YES cache=YES
+smartdns.ipset: rebuild status=statusSuccess errors=- same=YES cache=YES
+smartdns.nftset: rebuild status=statusSuccess errors=- same=YES cache=YES
+unbound.adb_list: rebuild status=statusSuccess errors=- same=YES cache=YES
+bind.rpz: rebuild status=statusSuccess errors=- same=YES cache=YES
+-- End --

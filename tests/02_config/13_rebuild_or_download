@@ -1,0 +1,87 @@
+Test when changed domains need a download instead of a rebuild, and that a start
+after a stop does not bring back an outdated block-list from the cache.
+
+-- File ubus/network.interface~dump.json --
+{ "interface": [ { "interface": "wan1", "up": false, "route": [] } ] }
+-- End --
+
+-- File ubus/service~list~name-adblock-fast.json --
+{}
+-- End --
+
+-- Testcase --
+import adb from 'adblock-fast';
+import { readfile, writefile, mkdir } from 'fs';
+let ti = adb._test_internals;
+global.warn = function() {};
+
+for (let d in ['', '/uci', '/uci/shm']) mkdir(MOCK_SEARCH_PATH[0] + d);
+let base = readfile(TESTDIR + '/mocks_resolved/uci/adblock-fast.json');
+
+let set = function(path, allowed, blocked, change) {
+	let c = json(base), o = c.config[0];
+	o.gateway_check = 'netifd';
+	o.allowed_domain = allowed;
+	o.blocked_domain = blocked;
+	if (change) change(o, c.file_url);
+	writefile(MOCK_SEARCH_PATH[0] + path, sprintf('%J', c));
+};
+// was/now: [allowed, blocked]
+let prepare = function(was, now, change) {
+	set('/uci/shm/adblock-fast.json', was[0], was[1], change);
+	set('/uci/adblock-fast.json', now[0], now[1], change);
+	writefile(adb.pkg.run_file, 'old config\n');
+	adb.env.load_config();
+};
+let trigger = function(label, was, now, change) {
+	prepare(was, now, change);
+	printf('%s: %s\n', label, adb.adb_config_cache('get', 'trigger_service') || '-');
+};
+let a = ['a.example'], ab = ['a.example', 'b.example'], ba = ['b.example', 'a.example'], bc = ['b.example', 'c.example'];
+let allow_list = (o, u) => { u[1].action = 'allow'; };
+let external = (o, u) => { o.dns = 'dnsmasq.conf'; o.dnsmasq_config_file_url = 'https://x.example/'; };
+
+trigger('allowed added', [a, a], [ab, a]);
+trigger('blocked added', [a, a], [a, ab]);
+trigger('both added', [a, a], [ab, ab]);
+trigger('allowed removed', [ab, a], [a, a]);
+trigger('blocked removed', [a, ab], [a, a]);
+trigger('replaced', [ab, a], [bc, a]);
+trigger('added and removed', [ab, a], [a, ab]);
+trigger('reordered', [ab, ab], [ba, ba]);
+trigger('allowed added, allow-list', [a, a], [ab, a], allow_list);
+trigger('blocked added, allow-list', [a, a], [a, ab], allow_list);
+trigger('external dnsmasq file', [a, a], [bc, bc], external);
+
+// Stopped: the block-list is in the cache.
+let start = function(label, was, now) {
+	prepare(was, now);
+	writefile(ti.dns_output.file, '');
+	writefile(ti.dns_output.cache, 'server=/b.example/\nserver=/old.example/\n');
+	let r = adb.start(['on_start']);
+	printf('%s: status=%s errors=%s list=%s\n', label, r?.status,
+		join(',', map(r?.errors || [], (e) => e.code)) || '-',
+		replace(trim(readfile(ti.dns_output.file) || ''), /\n/g, ' ') || '-');
+};
+start('start, no change', [a, a], [a, a]);
+start('start, allowed added', [a, a], [ab, a]);
+// There is no gateway: the error shows that a download was tried.
+start('start, blocked removed', [a, ab], [a, a]);
+-- End --
+
+-- Expect stdout --
+allowed added: rebuild
+blocked added: rebuild
+both added: rebuild
+allowed removed: download
+blocked removed: download
+replaced: download
+added and removed: download
+reordered: -
+allowed added, allow-list: rebuild
+blocked added, allow-list: download
+external dnsmasq file: -
+start, no change: status=statusSuccess errors=- list=server=/b.example/ server=/old.example/
+start, allowed added: status=statusSuccess errors=- list=server=/old.example/ server=/b.example/#
+start, blocked removed: status=statusFail errors=errorNoWanGateway list=-
+-- End --

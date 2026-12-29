@@ -1,5 +1,6 @@
-Test that the canary options are ignored in dnsmasq.addnhosts mode: the domains
-stay out of the block-list and changing the options does not ask for a rebuild.
+Test that the canary options are ignored in the modes where they cannot work:
+the domains stay out of the block-list and changing the options does not ask for
+a rebuild.
 
 -- Testcase --
 import adb from 'adblock-fast';
@@ -9,7 +10,7 @@ let ti = adb._test_internals;
 for (let d in ['', '/uci', '/uci/shm']) mkdir(MOCK_SEARCH_PATH[0] + d);
 let live = readfile(TESTDIR + '/mocks_resolved/uci/adblock-fast.json');
 
-for (let mode in ['dnsmasq.addnhosts', 'dnsmasq.servers']) {
+for (let mode in ['dnsmasq.addnhosts', 'dnsmasq.ipset', 'dnsmasq.nftset', 'smartdns.ipset', 'smartdns.nftset', 'dnsmasq.servers']) {
 	let c = json(live);
 	c.config[0].dns = mode;
 	writefile(MOCK_SEARCH_PATH[0] + '/uci/shm/adblock-fast.json', sprintf('%J', c));
@@ -35,7 +36,27 @@ dnsmasq.addnhosts built: YES
 dnsmasq.addnhosts mask.icloud.com: absent
 dnsmasq.addnhosts mask-h2.icloud.com: absent
 dnsmasq.addnhosts use-application-dns.net: absent
-dnsmasq.servers trigger: download
+dnsmasq.ipset trigger: -
+dnsmasq.ipset built: YES
+dnsmasq.ipset mask.icloud.com: absent
+dnsmasq.ipset mask-h2.icloud.com: absent
+dnsmasq.ipset use-application-dns.net: absent
+dnsmasq.nftset trigger: -
+dnsmasq.nftset built: YES
+dnsmasq.nftset mask.icloud.com: absent
+dnsmasq.nftset mask-h2.icloud.com: absent
+dnsmasq.nftset use-application-dns.net: absent
+smartdns.ipset trigger: -
+smartdns.ipset built: YES
+smartdns.ipset mask.icloud.com: absent
+smartdns.ipset mask-h2.icloud.com: absent
+smartdns.ipset use-application-dns.net: absent
+smartdns.nftset trigger: -
+smartdns.nftset built: YES
+smartdns.nftset mask.icloud.com: absent
+smartdns.nftset mask-h2.icloud.com: absent
+smartdns.nftset use-application-dns.net: absent
+dnsmasq.servers trigger: rebuild
 dnsmasq.servers built: YES
 dnsmasq.servers mask.icloud.com: PRESENT
 dnsmasq.servers mask-h2.icloud.com: PRESENT
