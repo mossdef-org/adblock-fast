@@ -126,6 +126,7 @@ sed -i '/^export default {/,/^};/{
 \t\tcount_lines: count_lines,\
 \t\tcount_blocked_domains: count_blocked_domains,\
 \t\tpkg_triggers: function() { return pkg.triggers; },\
+\t\tdnsmasq_instance_get_confdir: _dnsmasq_instance_get_confdir,\
 \t},
 }' "$patch_dir/adblock-fast.uc"
 
