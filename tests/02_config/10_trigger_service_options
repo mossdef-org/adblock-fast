@@ -23,7 +23,8 @@ let check = function(label, change) {
 check('same', (c, u) => null);
 for (let o in ['allow_non_ascii', 'canary_domains_icloud', 'canary_domains_mozilla', 'dnsmasq_validity_check', 'ipv6_enabled'])
 	check(o, (c, u) => { c[o] = '1'; });
-check('compressed_cache', (c, u) => { c.compressed_cache = '1'; });
+for (let o in ['dnsmasq_instance', 'smartdns_instance', 'compressed_cache', 'compressed_cache_dir', 'force_dns', 'force_dns_port', 'force_dns_interface', 'led'])
+	check(o, (c, u) => { c[o] = '1'; });
 check('verbosity', (c, u) => { c.verbosity = '2'; });
 for (let o in ['parallel_downloads', 'download_timeout', 'download_connect_timeout', 'download_max_time', 'download_allow_insecure',
 	'curl_additional_param', 'curl_max_file_size', 'curl_retry', 'config_update_enabled', 'config_update_url'])
@@ -45,7 +46,14 @@ canary_domains_icloud: download
 canary_domains_mozilla: download
 dnsmasq_validity_check: download
 ipv6_enabled: download
-compressed_cache: restart
+dnsmasq_instance: restart
+smartdns_instance: restart
+compressed_cache: -
+compressed_cache_dir: -
+force_dns: -
+force_dns_port: -
+force_dns_interface: -
+led: -
 verbosity: -
 parallel_downloads: -
 download_timeout: -

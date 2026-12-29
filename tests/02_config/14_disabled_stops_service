@@ -1,0 +1,70 @@
+Test that a start or reload with enabled=0 stops a running service, says why, and
+keeps the block-list as the cache for when the service is enabled again.
+
+-- File ubus/service~list~name-adblock-fast.json --
+{ "adblock-fast": { "data": { "status": "statusSuccess", "dns": "dnsmasq.servers" } } }
+-- End --
+
+-- Testcase --
+import adb from 'adblock-fast';
+import { readfile, writefile, mkdir, stat } from 'fs';
+let ti = adb._test_internals;
+
+let log = [];
+global.warn = function(m) { if (match(m, /disabled/)) push(log, trim(replace(m, /\x1b\[[0-9;]*m/g, ''))); };
+let orig_system = global.system;
+global.system = function(cmd) {
+	if (match(cmd, /^\/etc\/init\.d\//)) push(log, split(cmd, ' >')[0]);
+	return orig_system(cmd);
+};
+
+for (let d in ['', '/uci', '/uci/shm', '/leds', '/leds/green']) mkdir(MOCK_SEARCH_PATH[0] + d);
+adb.pkg.led_dir = MOCK_SEARCH_PATH[0] + '/leds/';
+let led = MOCK_SEARCH_PATH[0] + '/leds/green/trigger';
+writefile(led, 'default-on\n');
+
+let base = readfile(TESTDIR + '/mocks_resolved/uci/adblock-fast.json');
+let set = function(path, opts) {
+	let c = json(base);
+	for (let k, v in opts) c.config[0][k] = v;
+	writefile(MOCK_SEARCH_PATH[0] + path, sprintf('%J', c));
+};
+set('/uci/shm/adblock-fast.json', { led: 'green' });
+writefile(adb.pkg.run_file, 'old config\n');
+
+let servers = ti.dns_modes['dnsmasq.servers'];
+let run = function(label, param, opts) {
+	log = [];
+	set('/uci/adblock-fast.json', opts);
+	let r = adb.start([param]);
+	printf('%s: result=%s list=%s cache=%s run_file=%s led=%s\n', label, r?.status ?? '-',
+		stat(servers.file)?.size > 0 ? 'yes' : 'no', stat(servers.cache)?.size > 0 ? 'yes' : 'no',
+		trim(readfile(adb.pkg.run_file)), trim(readfile(led)));
+	for (let l in log) print('  ', l, '\n');
+};
+
+writefile(servers.file, 'server=/a.example/\n');
+run('disabled', 'reload', { enabled: '0', led: 'green' });
+run('disabled, not running', 'reload', { enabled: '0', led: 'green' });
+
+// dns and led changed together with enabled: what is in use has to be stopped
+writefile(servers.file, 'server=/a.example/\n');
+writefile(servers.cache, '');
+writefile(led, 'default-on\n');
+run('disabled, other dns', 'on_start', { enabled: '0', dns: 'unbound.adb_list', led: '' });
+
+run('enabled again', 'reload', { enabled: '1', led: 'green' });
+-- End --
+
+-- Expect stdout --
+disabled: result=- list=no cache=yes run_file=old config led=none
+  [WARN] The adblock-fast dev-test is disabled in the config, stopping it!
+  /etc/init.d/dnsmasq restart
+disabled, not running: result=- list=no cache=yes run_file=old config led=none
+  [ERROR] The adblock-fast is currently disabled!
+disabled, other dns: result=- list=no cache=yes run_file=old config led=none
+  [WARN] The adblock-fast dev-test is disabled in the config, stopping it!
+  /etc/init.d/dnsmasq restart
+enabled again: result=statusSuccess list=yes cache=no run_file= led=default-on
+  /etc/init.d/dnsmasq restart
+-- End --

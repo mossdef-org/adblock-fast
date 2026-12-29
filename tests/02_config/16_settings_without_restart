@@ -1,0 +1,78 @@
+Test that force_dns*, led and compressed_cache* changes are applied to a running
+service without a resolver restart, and that a changed instance does restart it.
+
+-- File ubus/service~list~name-adblock-fast.json --
+{ "adblock-fast": { "data": { "status": "statusSuccess", "dns": "dnsmasq.servers" } } }
+-- End --
+
+-- File uci/dhcp.json --
+{ "dnsmasq": [ { ".name": "main", "port": "5353" } ] }
+-- End --
+
+-- Testcase --
+import adb from 'adblock-fast';
+import { readfile, writefile, mkdir, stat, unlink } from 'fs';
+let ti = adb._test_internals;
+writefile(TESTDIR + '/etc/dhcp', 'present\n');
+global.warn = function() {};
+let restarts = 0;
+let orig_system = global.system;
+global.system = function(cmd) {
+	if (match(cmd, /^\/etc\/init\.d\/dnsmasq restart/)) restarts++;
+	return orig_system(cmd);
+};
+
+let top = MOCK_SEARCH_PATH[0];
+for (let d in ['', '/uci', '/uci/shm', '/leds', '/leds/green', '/leds/red', '/c1', '/c2']) mkdir(top + d);
+adb.pkg.led_dir = top + '/leds/';
+let base = readfile(TESTDIR + '/mocks_resolved/uci/adblock-fast.json');
+let set = function(path, opts) {
+	let c = json(base);
+	for (let k, v in opts) c.config[0][k] = v;
+	writefile(top + path, sprintf('%J', c));
+};
+let servers = ti.dns_modes['dnsmasq.servers'];
+let gz = (d) => stat(top + '/' + d + '/' + servers.gzip)?.size > 0 ? 'yes' : 'no';
+let led = (l) => trim(readfile(top + '/leds/' + l + '/trigger'));
+
+let was = { led: 'green', compressed_cache: '1', compressed_cache_dir: top + '/c1' };
+writefile(top + '/leds/green/trigger', 'default-on\n');
+writefile(top + '/leds/red/trigger', 'none\n');
+let run = function(label, change) {
+	let now = { ...was, ...change };
+	set('/uci/shm/adblock-fast.json', was);
+	set('/uci/adblock-fast.json', now);
+	writefile(adb.pkg.run_file, 'old config\n');
+	writefile(servers.file, 'server=/a.example/\n');
+	adb.env._loaded = false;
+	restarts = 0;
+	let r = adb.start(['reload']);
+	printf('%s: %s restarts=%d ports=%s rules=%d green=%s red=%s c1=%s c2=%s\n', label, r?.status, restarts,
+		join(',', r?.force_dns_ports || []) || '-', length(r?.firewall), led('green'), led('red'), gz('c1'), gz('c2'));
+	was = now;
+};
+run('no change', {});
+run('force_dns on', { force_dns: '1' });
+run('force_dns_port', { force_dns_port: ['53'] });
+run('force_dns_interface', { force_dns_interface: ['lan', 'guest'] });
+run('force_dns off', { force_dns: '0' });
+run('led changed', { led: 'red' });
+run('led off', { led: '' });
+run('cache dir', { compressed_cache_dir: top + '/c2' });
+run('cache off', { compressed_cache: '0' });
+run('instance', { dnsmasq_instance: ['main'] });
+unlink(TESTDIR + '/etc/dhcp');
+-- End --
+
+-- Expect stdout --
+no change: statusSuccess restarts=0 ports=- rules=0 green=default-on red=none c1=yes c2=no
+force_dns on: statusSuccess restarts=0 ports=53,853,5353 rules=3 green=default-on red=none c1=yes c2=no
+force_dns_port: statusSuccess restarts=0 ports=53,5353 rules=2 green=default-on red=none c1=yes c2=no
+force_dns_interface: statusSuccess restarts=0 ports=53,5353 rules=4 green=default-on red=none c1=yes c2=no
+force_dns off: statusSuccess restarts=0 ports=- rules=0 green=default-on red=none c1=yes c2=no
+led changed: statusSuccess restarts=0 ports=- rules=0 green=none red=default-on c1=yes c2=no
+led off: statusSuccess restarts=0 ports=- rules=0 green=none red=none c1=yes c2=no
+cache dir: statusSuccess restarts=0 ports=- rules=0 green=none red=none c1=no c2=yes
+cache off: statusSuccess restarts=0 ports=- rules=0 green=none red=none c1=no c2=no
+instance: statusSuccess restarts=1 ports=- rules=0 green=none red=none c1=no c2=no
+-- End --
