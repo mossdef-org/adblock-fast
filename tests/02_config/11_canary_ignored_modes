@@ -1,0 +1,64 @@
+Test that the canary options are ignored in the modes where they cannot work:
+the domains stay out of the block-list and changing the options does not ask for
+a rebuild.
+
+-- Testcase --
+import adb from 'adblock-fast';
+import { readfile, writefile, mkdir } from 'fs';
+let ti = adb._test_internals;
+
+for (let d in ['', '/uci', '/uci/shm']) mkdir(MOCK_SEARCH_PATH[0] + d);
+let live = readfile(TESTDIR + '/mocks_resolved/uci/adblock-fast.json');
+
+for (let mode in ['dnsmasq.addnhosts', 'dnsmasq.ipset', 'dnsmasq.nftset', 'smartdns.ipset', 'smartdns.nftset', 'dnsmasq.servers']) {
+	let c = json(live);
+	c.config[0].dns = mode;
+	writefile(MOCK_SEARCH_PATH[0] + '/uci/shm/adblock-fast.json', sprintf('%J', c));
+	c.config[0].canary_domains_icloud = '1';
+	c.config[0].canary_domains_mozilla = '1';
+	writefile(MOCK_SEARCH_PATH[0] + '/uci/adblock-fast.json', sprintf('%J', c));
+	writefile(adb.pkg.run_file, 'old config\n');
+
+	adb.env.load_config();
+	ti.append_urls();
+	printf('%s trigger: %s\n', mode, adb.adb_config_cache('get', 'trigger_service') || '-');
+	let ok = ti.download_lists();
+	let content = readfile(ti.dns_output.file) || '';
+	printf('%s built: %s\n', mode, ok && length(content) > 0 ? 'YES' : 'NO');
+	for (let d in ['mask.icloud.com', 'mask-h2.icloud.com', 'use-application-dns.net'])
+		printf('%s %s: %s\n', mode, d, index(content, d) >= 0 ? 'PRESENT' : 'absent');
+}
+-- End --
+
+-- Expect stdout --
+dnsmasq.addnhosts trigger: -
+dnsmasq.addnhosts built: YES
+dnsmasq.addnhosts mask.icloud.com: absent
+dnsmasq.addnhosts mask-h2.icloud.com: absent
+dnsmasq.addnhosts use-application-dns.net: absent
+dnsmasq.ipset trigger: -
+dnsmasq.ipset built: YES
+dnsmasq.ipset mask.icloud.com: absent
+dnsmasq.ipset mask-h2.icloud.com: absent
+dnsmasq.ipset use-application-dns.net: absent
+dnsmasq.nftset trigger: -
+dnsmasq.nftset built: YES
+dnsmasq.nftset mask.icloud.com: absent
+dnsmasq.nftset mask-h2.icloud.com: absent
+dnsmasq.nftset use-application-dns.net: absent
+smartdns.ipset trigger: -
+smartdns.ipset built: YES
+smartdns.ipset mask.icloud.com: absent
+smartdns.ipset mask-h2.icloud.com: absent
+smartdns.ipset use-application-dns.net: absent
+smartdns.nftset trigger: -
+smartdns.nftset built: YES
+smartdns.nftset mask.icloud.com: absent
+smartdns.nftset mask-h2.icloud.com: absent
+smartdns.nftset use-application-dns.net: absent
+dnsmasq.servers trigger: rebuild
+dnsmasq.servers built: YES
+dnsmasq.servers mask.icloud.com: PRESENT
+dnsmasq.servers mask-h2.icloud.com: PRESENT
+dnsmasq.servers use-application-dns.net: PRESENT
+-- End --
